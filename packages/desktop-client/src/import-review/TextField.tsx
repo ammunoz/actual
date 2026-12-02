@@ -28,6 +28,14 @@ export type TextFieldProps = {
   /** The test id of the input. */
   testId?: string;
   /**
+   * Commit even when the text is unchanged.
+   *
+   * Some fields want the commit as an ACTION, not just as a value: an
+   * empty memo still confirms the field and moves an edit chain on. The
+   * default stays false, so an unchanged amount (or date) does nothing.
+   */
+  commitUnchanged?: boolean;
+  /**
    * Confirm the text.
    *
    * The field does NOT close itself: whether the text is acceptable is
@@ -53,6 +61,7 @@ export function TextField({
   isValid,
   autoFocus = true,
   testId = 'import-review-editor-input',
+  commitUnchanged = false,
   onCommit,
 }: TextFieldProps) {
   const [text, setText] = useState(initialText);
@@ -64,6 +73,12 @@ export function TextField({
   // `onCommit` is assumed to APPLY unconditionally: every caller here
   // writes the value into its draft, which in turn updates `initialText`.
   const committedText = useRef(initialText);
+  // With `commitUnchanged`, the SAME value may be committed once even
+  // though it is already in `committedText`. This remembers that the one
+  // commit has happened, so the blur that follows Enter does not fire a
+  // second one. Typing anything clears it, so a later Enter on that value
+  // commits again.
+  const unchangedCommitConsumed = useRef<string | undefined>(undefined);
 
   // The field follows the value it was given when that value changes.
   //
@@ -80,6 +95,7 @@ export function TextField({
     setShownInitialText(initialText);
     setText(initialText);
     committedText.current = initialText;
+    unchangedCommitConsumed.current = undefined;
     setRefused(false);
   }
 
@@ -90,8 +106,16 @@ export function TextField({
     }
     // An unacceptable value leaves the last good commit in place, so
     // Enter followed by blur (or blur alone) commits at most once.
-    if (value === committedText.current) return;
+    // The memo field is the exception: confirming it is an action even
+    // when its text has not changed, so that Enter moves the chain on.
+    if (value === committedText.current) {
+      if (!commitUnchanged || unchangedCommitConsumed.current === value) return;
+    }
+    // Every successful commit consumes this value: the blur that follows
+    // an Enter (of an unchanged OR a changed value) must not commit it
+    // again. Typing resets the marker, so a later Enter commits afresh.
     committedText.current = value;
+    unchangedCommitConsumed.current = value;
     setRefused(false);
     onCommit(value);
   };
@@ -114,6 +138,9 @@ export function TextField({
         data-testid={testId}
         onChangeValue={value => {
           setText(value);
+          // A fresh edit of the text makes a later Enter a fresh commit,
+          // even if the user types back to what the field started with.
+          unchangedCommitConsumed.current = undefined;
           setRefused(false);
         }}
         onKeyDown={onKeyDown}

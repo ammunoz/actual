@@ -9,6 +9,7 @@ import { act, renderHook, waitFor } from '@testing-library/react';
 
 import { useCustomSyncedPref } from './use-custom-synced-pref';
 import {
+  editsEqual,
   readVendorMap,
   toReviewRows,
   useImportReview,
@@ -214,6 +215,31 @@ describe('readVendorMap', () => {
   });
 });
 
+describe('editsEqual', () => {
+  it('compares split legs by value, regardless of key order', () => {
+    // The same split can reach the hook with its fields spelled in a
+    // different order. A shallow JSON compare would call that a change,
+    // write a no-op UPDATE and add an undo step that does nothing.
+    const legs = [
+      { categoryId: 'c-1', amountCents: -1500 },
+      { amountCents: -500, categoryId: 'c-2' },
+    ];
+    const sameLegsDifferentKeyOrder = [
+      { amountCents: -1500, categoryId: 'c-1' },
+      { categoryId: 'c-2', amountCents: -500 },
+    ];
+    expect(
+      editsEqual({ splits: legs }, { splits: sameLegsDifferentKeyOrder }),
+    ).toBe(true);
+  });
+
+  it('treats undefined and missing keys alike, but not cleared values', () => {
+    expect(editsEqual({ memo: undefined }, {})).toBe(true);
+    expect(editsEqual({ memo: '' }, {})).toBe(false);
+    expect(editsEqual({}, { memo: 'a note' })).toBe(false);
+  });
+});
+
 describe('useImportReview', () => {
   const sendMock = vi.mocked(send);
   const prefMock = vi.mocked(useCustomSyncedPref);
@@ -400,6 +426,35 @@ describe('useImportReview', () => {
       result.current.edit(0, { memo: 'a note' });
     });
 
+    expect(result.current.unsavedWork).toEqual({
+      hasWork: true,
+      decided: 0,
+      edited: 1,
+    });
+  });
+
+  it('reports no work for an edit that leaves the row as it was', async () => {
+    // Confirming an empty memo is an action for the EDITOR (it moves the
+    // chain on), but it is not work the review has to write. Likewise an
+    // edit that sets a field back to the value the row already holds.
+    const { result } = await renderReview();
+
+    act(() => {
+      result.current.edit(0, { memo: '' });
+    });
+    expect(result.current.unsavedWork).toEqual({
+      hasWork: false,
+      decided: 0,
+      edited: 0,
+    });
+    expect(result.current.state?.rows[0].edits).toEqual({});
+
+    act(() => {
+      result.current.edit(0, { memo: 'a note' });
+    });
+    act(() => {
+      result.current.edit(0, { memo: 'a note' });
+    });
     expect(result.current.unsavedWork).toEqual({
       hasWork: true,
       decided: 0,
@@ -1315,6 +1370,62 @@ describe('useImportReview', () => {
     );
   });
 
+  it('does not update an already-imported row for a no-op memo edit', async () => {
+    // Confirming an empty memo moves the editor on, but the row is
+    // already in the budget: writing an UPDATE for it would be a no-op
+    // write that claims the user changed something.
+    sendMock.mockImplementation((async (name: string) => {
+      switch (name) {
+        case 'payees-get':
+          return PAYEES;
+        case 'accounts-get':
+          return ACCOUNTS;
+        case 'rules-get':
+          return RULES;
+        case 'get-categories':
+          return CATEGORIES;
+        case 'transactions-parse-file':
+          return PARSED;
+        case 'query':
+          return {
+            data: [{ id: 'txn-1', imported_id: 'FITID-1', account: 'a-1' }],
+            dependencies: [],
+          };
+        case 'transaction-update':
+          return {};
+        case 'transactions-import':
+          return {
+            updatedPreview: [],
+            added: [],
+            updated: [],
+            errors: [],
+          };
+        default:
+          throw new Error(`unexpected send: ${name}`);
+      }
+    }) as never);
+
+    const { result } = await renderReview();
+
+    act(() => {
+      result.current.edit(0, { memo: '' });
+    });
+    expect(result.current.unsavedWork.edited).toBe(0);
+
+    let applied: boolean | undefined;
+    await act(async () => {
+      applied = await result.current.apply();
+    });
+
+    // With nothing to change, the review says so rather than writing a
+    // no-op UPDATE to a transaction that is already in the budget.
+    expect(applied).toBe(false);
+    expect(sendMock).not.toHaveBeenCalledWith(
+      'transaction-update',
+      expect.anything(),
+    );
+  });
+
   it('updates the payee of a row that is already in the budget', async () => {
     sendMock.mockImplementation((async (name: string) => {
       switch (name) {
@@ -1654,6 +1765,30 @@ describe('useImportReview', () => {
     expect(result.current.state?.rows[0].edits.payeeCanonical).toBeUndefined();
   });
 
+  it('does not add an undo step for an edit that changes nothing', async () => {
+    // A no-op commit (confirming an empty memo) is an action for the
+    // editor, but it must not leave an undo step that appears to do
+    // nothing when the user presses undo.
+    const { result } = await renderReview();
+
+    act(() => {
+      result.current.edit(0, { payeeCanonical: 'Demo Grocery Store' });
+    });
+    act(() => {
+      result.current.edit(0, { payeeCanonical: 'Demo Grocery Store' });
+    });
+    act(() => {
+      result.current.edit(0, { memo: '' });
+    });
+
+    act(() => {
+      result.current.undo();
+    });
+    // The one undo takes back the REAL edit, not the last no-op.
+    expect(result.current.state?.rows[0].edits.payeeCanonical).toBeUndefined();
+    expect(result.current.unsavedWork.hasWork).toBe(false);
+  });
+
   it('undoes a decision', async () => {
     const { result } = await renderReview();
 
@@ -1844,6 +1979,41 @@ describe('useImportReview', () => {
     expect(setPref).toHaveBeenCalledTimes(1);
     const written = JSON.parse(setPref.mock.calls[0][0]);
     expect(written.entries['Demo Vendor']).toBe('p-1');
+  });
+
+  it('keeps a confirmed payee through a no-op re-confirmation', async () => {
+    // Confirming a highlighted resolver match is a real edit: `withPayee`
+    // adds `transferAccountId: ''`, so the first confirmation teaches the
+    // vendor map. Re-confirming the same pick is a no-op for the review's
+    // state, and must not erase or duplicate that choice.
+    const setPref = vi.fn();
+    prefMock.mockReturnValue([undefined, setPref]);
+
+    const { result } = await renderReview();
+    act(() => {
+      result.current.edit(
+        0,
+        { payeeCanonical: 'Demo Grocery Store', transferAccountId: '' },
+        { chosenPayeeId: 'p-1' },
+      );
+    });
+    act(() => {
+      result.current.edit(
+        0,
+        { payeeCanonical: 'Demo Grocery Store', transferAccountId: '' },
+        { chosenPayeeId: 'p-1' },
+      );
+    });
+    expect(result.current.unsavedWork.edited).toBe(1);
+
+    await act(async () => {
+      await result.current.apply();
+    });
+
+    expect(setPref).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(setPref.mock.calls[0][0]).entries['Demo Vendor']).toBe(
+      'p-1',
+    );
   });
 
   it('does not write a vendor map entry for a payee whose name is the raw name', async () => {

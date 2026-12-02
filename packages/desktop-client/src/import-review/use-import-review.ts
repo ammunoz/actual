@@ -414,6 +414,32 @@ export function readVendorMap(raw: string | undefined): VendorMap | undefined {
 }
 
 /**
+ * Pure: whether two sets of edits say the same thing.
+ *
+ * Edits are a flat record apart from `splits`, which is an array of legs.
+ * Keys are sorted at every level, undefined keys are dropped, and values
+ * are compared by value — so two splits whose legs list their fields in
+ * a different order still compare equal.
+ */
+export function editsEqual(a: PreviewEdits, b: PreviewEdits): boolean {
+  // Stable stringify: keys are sorted at every level, so two splits whose
+  // legs list their fields in a different order still compare equal.
+  const stable = (value: unknown): string => {
+    if (Array.isArray(value)) return `[${value.map(stable).join(',')}]`;
+    if (value !== null && typeof value === 'object') {
+      const entries = Object.entries(value as Record<string, unknown>)
+        .filter(([, entry]) => entry !== undefined)
+        .sort(([left], [right]) => left.localeCompare(right));
+      return `{${entries
+        .map(([key, entry]) => `${JSON.stringify(key)}:${stable(entry)}`)
+        .join(',')}}`;
+    }
+    return JSON.stringify(value) ?? 'undefined';
+  };
+  return stable(a) === stable(b);
+}
+
+/**
  * Pure: turn Actual's parsed transactions into review rows.
  *
  * Actual's parser returns `imported_payee` (the raw vendor string), `amount`
@@ -1884,6 +1910,23 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
       const current = stateRef.current;
       const edited = current?.rows[index];
       if (!current || !edited) return;
+      // Confirming a field is an action, even when its value is the one
+      // the row already holds (an empty memo, for example). The editor
+      // needs the commit to move its chain on, but the review must not
+      // turn that into work: a no-op edit would write an UPDATE for an
+      // already-imported row, mark the row as touched and add an undo
+      // step that does nothing.
+      const mergedEdits = { ...edited.edits, ...edits };
+      // The memo editor confirms the value it SHOWS, which for a row the
+      // user has not touched is the bank memo (or nothing at all). That
+      // value is what "unchanged" means here: confirming an empty memo
+      // must not be mistaken for the user clearing a note, nor confirming
+      // the bank's own note for a new edit.
+      const currentValueEdits: PreviewEdits = { ...edited.edits };
+      if (edits.memo !== undefined) {
+        currentValueEdits.memo = edited.edits.memo ?? edited.memo ?? '';
+      }
+      if (editsEqual(mergedEdits, currentValueEdits)) return;
       pushUndo(current, cursor);
       // Remember that the user touched this row, so the apply step can
       // update the matched transaction in place.
@@ -1895,7 +1938,12 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
       // The user picked a payee for a vendor string the budget does not
       // know. Remembering that is what the vendor map is for: the next
       // import of the same file resolves to the same payee without
-      // asking.
+      // asking. This stays AFTER the no-op check and AFTER pushUndo: a
+      // choice has to be recorded after the snapshot, or undo would put
+      // it straight back. Confirming a highlighted resolver match is NOT
+      // a no-op — `withPayee` adds `transferAccountId: ''` — so a
+      // first-time confirmation still teaches the map. Skipping here only
+      // means re-confirming a choice that was already recorded.
       const chosenId = opts?.chosenPayeeId;
       if (chosenId) {
         const payee = payees.find(candidate => candidate.id === chosenId);
@@ -1911,13 +1959,13 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
 
       // Commit synchronously: `apply` in the same tick reads the ref, not
       // the state the last render captured.
-      commitState(updateEdits(current, rowKey(edited), edits));
+      commitState(updateEdits(current, rowKey(edited), mergedEdits));
 
       // A rule's outcome can depend on what the user just changed: a rule
       // that says "this payee is this category" fires on the payee. So the
       // engine is asked again about this row — otherwise a rule that
       // starts to apply would go on discarding the user's edit in silence.
-      void refreshEffectsFor([{ ...edited, edits }]);
+      void refreshEffectsFor([{ ...edited, edits: mergedEdits }]);
     },
     [commitState, pushUndo, payees, refreshEffectsFor],
   );

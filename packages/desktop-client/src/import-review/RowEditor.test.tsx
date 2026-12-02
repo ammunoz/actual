@@ -2,7 +2,7 @@ import type {
   PreviewRow,
   ReviewCategory,
 } from '@actual-app/core/server/transactions/import/review/index';
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 
 import { RowEditor } from './RowEditor';
@@ -160,5 +160,118 @@ describe('the row editor', () => {
     expect(
       options.map(option => option.getAttribute('data-highlighted')),
     ).toEqual(['true', 'false']);
+  });
+
+  it('confirms an empty memo with Enter', () => {
+    // Confirming the notes is an action: a row with no memo at all still
+    // has to be confirmable, so the edit chain can move past this field.
+    const onCommit = vi.fn();
+    render(
+      <RowEditor
+        row={mkRow()}
+        mode="memo"
+        payees={[]}
+        categories={[]}
+        onCommit={onCommit}
+      />,
+    );
+
+    fireEvent.keyDown(screen.getByTestId('import-review-editor-input'), {
+      key: 'Enter',
+    });
+
+    expect(onCommit).toHaveBeenCalledTimes(1);
+    expect(onCommit).toHaveBeenCalledWith({ memo: '' });
+  });
+
+  it('confirms an unchanged memo once, not again on blur', () => {
+    // The blur that follows Enter must not fire a second commit: the
+    // review's onCommit advances the chain, so a second one could skip a
+    // field or write the same edit twice.
+    const onCommit = vi.fn();
+    render(
+      <RowEditor
+        row={mkRow({ edits: { memo: 'a note' } })}
+        mode="memo"
+        payees={[]}
+        categories={[]}
+        onCommit={onCommit}
+      />,
+    );
+
+    const input = screen.getByTestId('import-review-editor-input');
+    fireEvent.keyDown(input, { key: 'Enter' });
+    fireEvent.blur(input);
+
+    expect(onCommit).toHaveBeenCalledTimes(1);
+    expect(onCommit).toHaveBeenCalledWith({ memo: 'a note' });
+  });
+
+  it('commits a changed memo once, not again on blur', () => {
+    // The blur following Enter used to fire a second commit of the NEW
+    // value too, which would advance the edit chain twice.
+    const onCommit = vi.fn();
+    render(
+      <RowEditor
+        row={mkRow()}
+        mode="memo"
+        payees={[]}
+        categories={[]}
+        onCommit={onCommit}
+      />,
+    );
+
+    const input = screen.getByTestId('import-review-editor-input');
+    fireEvent.change(input, { target: { value: 'a note' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    fireEvent.blur(input);
+
+    expect(onCommit).toHaveBeenCalledTimes(1);
+    expect(onCommit).toHaveBeenCalledWith({ memo: 'a note' });
+  });
+
+  it('commits once after typing away from and back to the original memo', () => {
+    // Typing resets the one-commit-per-value guard: returning to the
+    // value the field started with and pressing Enter still confirms it.
+    const onCommit = vi.fn();
+    render(
+      <RowEditor
+        row={mkRow({ edits: { memo: 'a note' } })}
+        mode="memo"
+        payees={[]}
+        categories={[]}
+        onCommit={onCommit}
+      />,
+    );
+
+    const input = screen.getByTestId('import-review-editor-input');
+    fireEvent.change(input, { target: { value: 'a different note' } });
+    fireEvent.change(input, { target: { value: 'a note' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    fireEvent.blur(input);
+
+    expect(onCommit).toHaveBeenCalledTimes(1);
+    expect(onCommit).toHaveBeenCalledWith({ memo: 'a note' });
+  });
+
+  it('does not commit an unchanged amount with Enter', () => {
+    // Only the memo treats confirmation as an action. An amount the user
+    // has not changed must stay a no-op, as it was before.
+    const onCommit = vi.fn();
+    render(
+      <RowEditor
+        row={mkRow()}
+        mode="amount"
+        payees={[]}
+        categories={[]}
+        onCommit={onCommit}
+      />,
+    );
+
+    const input = screen.getByTestId('import-review-editor-input');
+    fireEvent.keyDown(input, { key: 'Enter' });
+    fireEvent.blur(input);
+
+    expect(onCommit).not.toHaveBeenCalled();
   });
 });

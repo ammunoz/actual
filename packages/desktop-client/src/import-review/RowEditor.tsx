@@ -222,6 +222,10 @@ export function RowEditor({
           initialText={initialTextForMode('memo', row)}
           // Anything is a valid note, so this field never refuses.
           isValid={() => true}
+          // Confirming the notes is an action: an empty note — or one
+          // equal to what the row already has — still confirms the field
+          // and lets the edit chain move on.
+          commitUnchanged
           onCommit={text => {
             onCommit({ ...row.edits, memo: text });
           }}
