@@ -17,6 +17,8 @@
 
 import { useCallback } from 'react';
 
+import { useNavigate } from '#hooks/useNavigate';
+
 import { KEYBOARD_MODE_PREF } from './types';
 import { useCustomSyncedPref } from './use-custom-synced-pref';
 
@@ -107,4 +109,41 @@ export function useOpenImportModalFor(): (
       ),
     [keyboardMode],
   );
+}
+
+/**
+ * Whether a sidebar import entry should be shown, given the raw opt-in
+ * pref value (the synced pref stores the string `'true'` when on).
+ *
+ * The sidebar entries are ours, not upstream's: upstream has no import
+ * button on the sidebar, and its own import modal requires an account id,
+ * so there is no upstream non-account import to fall back to. With the
+ * feature off we therefore hide the entry entirely, restoring upstream's
+ * behavior.
+ */
+export function isSidebarImportVisible(
+  keyboardMode: string | undefined,
+): boolean {
+  return keyboardMode === 'true';
+}
+
+/**
+ * The shared sidebar entry: reads the opt-in pref and navigates to the
+ * standalone setup page when the feature is on.
+ *
+ * `isVisible` is part of the result so both sidebar implementations stay in
+ * sync — one entry point decides both whether the button exists and where it
+ * goes.
+ */
+export function useImportEntry(): {
+  isVisible: boolean;
+  open: () => void;
+} {
+  const [keyboardMode] = useCustomSyncedPref(KEYBOARD_MODE_PREF);
+  const navigate = useNavigate();
+
+  return {
+    isVisible: isSidebarImportVisible(keyboardMode),
+    open: () => void navigate('/import'),
+  };
 }

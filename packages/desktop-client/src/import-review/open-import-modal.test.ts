@@ -1,4 +1,8 @@
-import { buildImportModal, isKeyboardReviewFile } from './open-import-modal';
+import {
+  buildImportModal,
+  isKeyboardReviewFile,
+  isSidebarImportVisible,
+} from './open-import-modal';
 
 describe('isKeyboardReviewFile', () => {
   it('accepts OFX and QFX', () => {
@@ -61,5 +65,19 @@ describe('buildImportModal', () => {
     const off = buildImportModal('a-1', '/tmp/t.csv', onImported, false);
     const on = buildImportModal('a-1', '/tmp/t.csv', onImported, true);
     expect(off).toEqual(on);
+  });
+});
+
+describe('isSidebarImportVisible', () => {
+  it('hides the sidebar entry when the keyboard review is off', () => {
+    expect(isSidebarImportVisible('false')).toBe(false);
+  });
+
+  it('hides the sidebar entry when the pref was never set', () => {
+    expect(isSidebarImportVisible(undefined)).toBe(false);
+  });
+
+  it('shows the sidebar entry when the keyboard review is on', () => {
+    expect(isSidebarImportVisible('true')).toBe(true);
   });
 });
