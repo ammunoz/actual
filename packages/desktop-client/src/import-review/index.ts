@@ -24,7 +24,7 @@ export {
 } from './build-payload';
 export type { BuildPayloadOpts } from './build-payload';
 
-export { useImportReviewCommand } from './command';
+export { shouldBlockCommandBar, useImportReviewCommand } from './command';
 export type {
   ImportReviewCommandItem,
   UseImportReviewCommand,

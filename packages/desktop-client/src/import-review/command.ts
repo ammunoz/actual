@@ -14,6 +14,7 @@ import { useTranslation } from 'react-i18next';
 
 import { SvgKeyboard } from '@actual-app/components/icons/v1';
 
+import { REVIEW_SCOPE } from './keymap';
 import type { ImportReviewSession } from './session';
 import { KEYBOARD_MODE_PREF } from './types';
 import { useCustomSyncedPref } from './use-custom-synced-pref';
@@ -42,6 +43,26 @@ export type UseImportReviewCommand = {
   /** The saved review, if there is one. */
   session: ImportReviewSession | undefined;
 };
+
+/**
+ * Whether the command bar must stay closed on a Ctrl/Cmd+K.
+ *
+ * A modal already owns the keyboard, and so does the review — but only while
+ * its hotkey scope is actually enabled. On the `/import` setup screen (before
+ * a file is chosen) the scope is off, so the command bar must keep working.
+ * Reading the scope instead of the URL keeps the two in lockstep: the page
+ * owns the scope and turns it off only on the setup screen. The scope stays
+ * active under a modal raised on the review, which `modalCount` catches.
+ */
+export function shouldBlockCommandBar({
+  modalCount,
+  activeScopes,
+}: {
+  modalCount: number;
+  activeScopes: readonly string[];
+}): boolean {
+  return modalCount > 0 || activeScopes.includes(REVIEW_SCOPE);
+}
 
 /**
  * Read the preference and build the command-bar item.
