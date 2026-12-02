@@ -396,6 +396,33 @@ export function actionForHotkey(hotkey: string): ReviewAction | undefined {
 }
 
 /**
+ * Whether a key event should be ignored as a non-command.
+ *
+ * Two kinds of event must never reach a hotkey:
+ *
+ * - A key pressed while an IME is composing. Browsers deliver the
+ *   intermediate `Enter`/`Escape` that confirms or cancels a composition
+ *   to the page as well, and acting on them would submit a field or close
+ *   a pane while the user was still typing. `isComposing` is the standard
+ *   signal; `keyCode === 229` is the fallback for browsers that do not set
+ *   it (229 is the vendor-reserved "processing" key code).
+ * - An auto-repeat from a held key. Deciding a row is destructive, so a
+ *   held `a`/`r` must not decide dozens of rows. Navigation is the
+ *   exception: holding `j`/`k` to move through rows is useful, so callers
+ *   that resolve to a navigation action pass `allowRepeat: true`.
+ *
+ * React's synthetic keyboard events forward both signals on `nativeEvent`;
+ * `react-hotkeys-hook` receives the native event directly.
+ */
+export function shouldIgnoreKeyEvent(
+  event: Pick<KeyboardEvent, 'isComposing' | 'keyCode' | 'repeat'>,
+  opts?: { allowRepeat?: boolean },
+): boolean {
+  if (event.isComposing || event.keyCode === 229) return true;
+  return event.repeat && opts?.allowRepeat !== true;
+}
+
+/**
  * The actions that end the review, in the order they are offered.
  */
 export const CLOSING_ACTIONS: readonly ReviewAction[] = Object.freeze([

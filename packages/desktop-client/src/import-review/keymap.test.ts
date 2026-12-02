@@ -6,6 +6,7 @@ import {
   REVIEW_ACTIONS,
   REVIEW_ACTIONS_COVER_EVERY_ACTION,
   ROW_ACTIONS,
+  shouldIgnoreKeyEvent,
   TRUST_LEVEL_KEYS,
   TRUST_LEVELS,
 } from './keymap';
@@ -220,6 +221,48 @@ describe('actionForHotkey', () => {
   it('returns undefined for an unknown key', () => {
     expect(actionForHotkey('q')).toBeUndefined();
     expect(actionForHotkey('')).toBeUndefined();
+  });
+});
+
+describe('shouldIgnoreKeyEvent', () => {
+  const normal = { isComposing: false, keyCode: 65, repeat: false };
+
+  it('lets a normal key through', () => {
+    expect(shouldIgnoreKeyEvent(normal)).toBe(false);
+    expect(shouldIgnoreKeyEvent(normal, { allowRepeat: true })).toBe(false);
+  });
+
+  it('ignores a key pressed during IME composition', () => {
+    expect(shouldIgnoreKeyEvent({ ...normal, isComposing: true })).toBe(true);
+  });
+
+  it('ignores the vendor-reserved composition keyCode 229', () => {
+    expect(shouldIgnoreKeyEvent({ ...normal, keyCode: 229 })).toBe(true);
+  });
+
+  it('ignores a repeated key by default', () => {
+    expect(shouldIgnoreKeyEvent({ ...normal, repeat: true })).toBe(true);
+  });
+
+  it('lets a repeated key through when repeat is allowed', () => {
+    expect(
+      shouldIgnoreKeyEvent({ ...normal, repeat: true }, { allowRepeat: true }),
+    ).toBe(false);
+  });
+
+  it('still ignores composition even when repeat is allowed', () => {
+    expect(
+      shouldIgnoreKeyEvent(
+        { ...normal, isComposing: true, repeat: true },
+        { allowRepeat: true },
+      ),
+    ).toBe(true);
+    expect(
+      shouldIgnoreKeyEvent(
+        { ...normal, keyCode: 229, repeat: true },
+        { allowRepeat: true },
+      ),
+    ).toBe(true);
   });
 });
 

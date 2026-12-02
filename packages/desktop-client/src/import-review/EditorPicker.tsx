@@ -12,6 +12,7 @@ import {
   nextHighlightIndex,
 } from './editor-mode';
 import type { EditorSuggestion } from './editor-mode';
+import { shouldIgnoreKeyEvent } from './keymap';
 
 export type EditorPickerProps = {
   /** The label of the field. */
@@ -272,7 +273,13 @@ export function EditorPicker({
   };
 
   const onKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
-    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+    // Arrows navigate the list (holding one is useful); Enter picks. Both
+    // belong to the IME during composition, but only the arrows may repeat.
+    const isArrow = event.key === 'ArrowDown' || event.key === 'ArrowUp';
+    if (shouldIgnoreKeyEvent(event.nativeEvent, { allowRepeat: isArrow })) {
+      return;
+    }
+    if (isArrow) {
       // The caret would jump to the start or the end of the field, which
       // is not what the arrow keys mean here.
       event.preventDefault();

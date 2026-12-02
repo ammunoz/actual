@@ -18,6 +18,7 @@ import type {
 } from '@actual-app/core/server/transactions/import/review/index';
 
 import { EditorPicker } from './EditorPicker';
+import { shouldIgnoreKeyEvent } from './keymap';
 import { transferTargets } from './transfer-mode';
 
 export type TransferPaneProps = {
@@ -118,7 +119,10 @@ export function TransferPane({
   // disables the `app` scope. So this key is free.
   useHotkeys(
     'ctrl+enter',
-    () => {
+    event => {
+      // Ctrl+Enter can also confirm an IME composition. Do not save a
+      // half-composed transfer.
+      if (shouldIgnoreKeyEvent(event)) return;
       commit();
     },
     {
