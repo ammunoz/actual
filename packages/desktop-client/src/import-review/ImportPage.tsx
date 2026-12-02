@@ -110,6 +110,7 @@ import { newRuleSeed, rulesForRow } from './rules';
 import type { ReviewRule } from './rules';
 import { readSession } from './session';
 import type { ImportReviewSession } from './session';
+import { shouldApplySuggestion } from './setup-suggestion';
 import { SplitPane } from './SplitPane';
 import { StatusChip } from './StatusChip';
 import { TransferPane } from './TransferPane';
@@ -282,6 +283,9 @@ export function ImportPage({
   // must not overwrite it. Cleared in the picker's onChange so an explicit
   // choice always wins.
   const suggestedAccountRef = useRef<string | null>(null);
+  // Set once the user changes the account picker. A late identity result must
+  // not overwrite an explicit choice made while the lookup was in flight.
+  const accountPickedRef = useRef(false);
   const [pickedFile, setPickedFile] = useState<string | null>(null);
   const filePickRef = useRef(0);
   const [setupMessage, setSetupMessage] = useState<{
@@ -321,6 +325,7 @@ export function ImportPage({
       // as fresh: if this one has no suggestion, fall back to the default
       // rather than silently keeping the old file's account.
       suggestedAccountRef.current = null;
+      accountPickedRef.current = false;
       setSetupAccount(openAccounts[0]?.id ?? '');
 
       let suggestion: string | undefined;
@@ -337,8 +342,16 @@ export function ImportPage({
         // A file we cannot read for identity is still reviewable. The full
         // parse in the review owns the real error surface.
       }
-      // A newer pick may have finished while this one was awaiting the IPC.
-      if (pick !== filePickRef.current) return;
+      // A newer pick, or an explicit account choice made while the IPC was in
+      // flight, supersedes this result.
+      if (
+        !shouldApplySuggestion({
+          pick,
+          currentPick: filePickRef.current,
+          accountPicked: accountPickedRef.current,
+        })
+      )
+        return;
 
       suggestedAccountRef.current = suggestion ?? null;
       if (suggestion) {
@@ -2239,8 +2252,10 @@ export function ImportPage({
             data-testid="import-review-setup-account"
             value={setupAccount}
             onChange={event => {
-              // An explicit choice wins over any suggestion.
+              // An explicit choice wins over any suggestion, including one
+              // still in flight from the identity lookup.
               suggestedAccountRef.current = null;
+              accountPickedRef.current = true;
               setSetupMessage(null);
               setSetupAccount(event.target.value);
             }}
