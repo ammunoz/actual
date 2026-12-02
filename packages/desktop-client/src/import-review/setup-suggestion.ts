@@ -7,6 +7,8 @@
  * Keeping the decision pure makes the race testable without mounting the page.
  */
 
+import { isKeyboardReviewFile } from './open-import-modal';
+
 export type SuggestionGuard = {
   /** The pick counter captured when the lookup started. */
   pick: number;
@@ -28,4 +30,16 @@ export function shouldApplySuggestion({
   accountPicked,
 }: SuggestionGuard): boolean {
   return pick === currentPick && !accountPicked;
+}
+
+/**
+ * Whether a file picked on the setup screen can enter the keyboard review.
+ *
+ * The dialog only offers OFX/QFX, but a file can still arrive from elsewhere
+ * (a drop, a stale dialog filter, a future caller). The setup screen checks
+ * this before committing the file to the URL so a non-OFX file gets a clear
+ * message instead of a parse failure deep inside the review.
+ */
+export function isReviewableSetupFile(filename: string): boolean {
+  return isKeyboardReviewFile(filename);
 }

@@ -1,4 +1,7 @@
-import { shouldApplySuggestion } from './setup-suggestion';
+import {
+  isReviewableSetupFile,
+  shouldApplySuggestion,
+} from './setup-suggestion';
 
 describe('shouldApplySuggestion', () => {
   it('applies a result from the current file when no account was picked', () => {
@@ -23,5 +26,18 @@ describe('shouldApplySuggestion', () => {
     expect(
       shouldApplySuggestion({ pick: 1, currentPick: 3, accountPicked: true }),
     ).toBe(false);
+  });
+});
+
+describe('isReviewableSetupFile', () => {
+  it('accepts OFX and QFX', () => {
+    expect(isReviewableSetupFile('/tmp/transactions.ofx')).toBe(true);
+    expect(isReviewableSetupFile('/tmp/transactions.qfx')).toBe(true);
+  });
+
+  it('rejects every format the setup dialog no longer offers', () => {
+    for (const name of ['t.qif', 't.csv', 't.tsv', 't.xml']) {
+      expect(isReviewableSetupFile(`/tmp/${name}`)).toBe(false);
+    }
   });
 });

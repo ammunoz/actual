@@ -110,7 +110,10 @@ import { newRuleSeed, rulesForRow } from './rules';
 import type { ReviewRule } from './rules';
 import { readSession } from './session';
 import type { ImportReviewSession } from './session';
-import { shouldApplySuggestion } from './setup-suggestion';
+import {
+  isReviewableSetupFile,
+  shouldApplySuggestion,
+} from './setup-suggestion';
 import { SplitPane } from './SplitPane';
 import { StatusChip } from './StatusChip';
 import { TransferPane } from './TransferPane';
@@ -314,12 +317,25 @@ export function ImportPage({
       const res = await window.Actual.openFileDialog({
         filters: [
           {
-            name: t('Financial files'),
-            extensions: ['qif', 'ofx', 'qfx', 'csv', 'tsv', 'xml'],
+            name: t('OFX/QFX files'),
+            extensions: ['ofx', 'qfx'],
           },
         ],
       });
       if (!res?.[0]) return;
+      // Belt and braces: the review only handles OFX/QFX. If a file from
+      // another source slips through, explain it here rather than navigating
+      // to a review that cannot parse it.
+      if (!isReviewableSetupFile(res[0])) {
+        setPickedFile(null);
+        setSetupMessage({
+          kind: 'error',
+          text: t(
+            'The keyboard review handles OFX and QFX files only. Use the Import button on the account to import other file types.',
+          ),
+        });
+        return;
+      }
       setPickedFile(res[0]);
       // A previous pick may have suggested an account. Treat every new file
       // as fresh: if this one has no suggestion, fall back to the default
@@ -350,8 +366,9 @@ export function ImportPage({
           currentPick: filePickRef.current,
           accountPicked: accountPickedRef.current,
         })
-      )
+      ) {
         return;
+      }
 
       suggestedAccountRef.current = suggestion ?? null;
       if (suggestion) {
