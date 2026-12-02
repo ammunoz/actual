@@ -1763,4 +1763,235 @@ describe('useImportReview', () => {
 
     expect(setPref).not.toHaveBeenCalled();
   });
+
+  it('does not import twice when apply succeeds and is pressed again', async () => {
+    // A changing apply navigates away. A second Ctrl+S in the gap before the
+    // navigation must not re-run the import on the same rows: a row without
+    // a FITID has no dedup key to protect it from being added twice.
+    const { result } = await renderReview();
+
+    let first: boolean | undefined;
+    let second: boolean | undefined;
+    await act(async () => {
+      first = await result.current.apply();
+      second = await result.current.apply();
+    });
+
+    expect(first).toBe(true);
+    expect(second).toBe(false);
+    const imports = sendMock.mock.calls.filter(
+      call => call[0] === 'transactions-import' && call[1]?.isPreview === false,
+    );
+    expect(imports).toHaveLength(1);
+  });
+
+  it('allows a retry after an apply fails', async () => {
+    // A failure must RELEASE the reentrancy guard: the user has to be able
+    // to press Import again after a transient server error.
+    let failOnce = true;
+    sendMock.mockImplementation((async (name: string, args: unknown) => {
+      switch (name) {
+        case 'payees-get':
+          return PAYEES;
+        case 'accounts-get':
+          return ACCOUNTS;
+        case 'rules-get':
+          return RULES;
+        case 'get-categories':
+          return CATEGORIES;
+        case 'transactions-parse-file':
+          return PARSED;
+        case 'query':
+          return { data: [], dependencies: [] };
+        case 'transactions-import': {
+          if ((args as { isPreview?: boolean })?.isPreview === false) {
+            if (failOnce) {
+              failOnce = false;
+              throw new Error('server unavailable');
+            }
+            return {
+              updatedPreview: [],
+              added: [{ id: 'trx-1' }],
+              updated: [],
+              errors: [],
+            };
+          }
+          return { updatedPreview: [], added: [], updated: [], errors: [] };
+        }
+        default:
+          throw new Error(`unexpected send: ${name}`);
+      }
+    }) as never);
+
+    const { result } = await renderReview();
+
+    let first: boolean | undefined;
+    let second: boolean | undefined;
+    await act(async () => {
+      first = await result.current.apply();
+    });
+    await act(async () => {
+      second = await result.current.apply();
+    });
+
+    expect(first).toBe(false);
+    expect(second).toBe(true);
+    const imports = sendMock.mock.calls.filter(
+      call => call[0] === 'transactions-import' && call[1]?.isPreview === false,
+    );
+    expect(imports).toHaveLength(2);
+  });
+
+  it('uses refreshed rule effects when apply follows an edit immediately', async () => {
+    // `edit` refreshes the effects fire-and-forget. A keypress in the same
+    // tick must still import the RULE's value for the controlled field, not
+    // the value the apply closure captured before the refresh answered.
+    const { result } = await renderReview();
+    const key = result.current.state?.rows[0].previewKey;
+    expect(key).toBeDefined();
+
+    let ruleFired = false;
+    sendMock.mockImplementation((async (name: string, args: unknown) => {
+      switch (name) {
+        case 'payees-get':
+          return PAYEES;
+        case 'accounts-get':
+          return ACCOUNTS;
+        case 'rules-get':
+          return RULES;
+        case 'get-categories':
+          return CATEGORIES;
+        case 'transactions-parse-file':
+          return PARSED;
+        case 'query':
+          return { data: [], dependencies: [] };
+        case 'transactions-import': {
+          if ((args as { isPreview?: boolean })?.isPreview === true) {
+            return {
+              updatedPreview: [],
+              added: [],
+              updated: [],
+              errors: [],
+              ruledTransactions: ruleFired
+                ? [
+                    {
+                      _previewKey: key,
+                      _appliedRules: [{ id: 'rule-1', fields: ['category'] }],
+                      category: 'c-1',
+                      date: '2026-09-07',
+                      amount: -2500,
+                    },
+                  ]
+                : [],
+            };
+          }
+          return {
+            updatedPreview: [],
+            added: [{ id: 'trx-1' }],
+            updated: [],
+            errors: [],
+          };
+        }
+        default:
+          throw new Error(`unexpected send: ${name}`);
+      }
+    }) as never);
+
+    ruleFired = true;
+    await act(async () => {
+      result.current.edit(0, { memo: 'edited just before applying' });
+      await result.current.apply();
+    });
+
+    const imports = sendMock.mock.calls.filter(
+      call => call[0] === 'transactions-import' && call[1]?.isPreview === false,
+    );
+    expect(imports).toHaveLength(1);
+    const transactions = imports[0][1]?.transactions as {
+      category?: string;
+      notes?: string;
+    }[];
+    expect(transactions[0].category).toBe('c-1');
+    // The edit itself must be in the payload too. `apply` reads the state
+    // ref, not the state its closure captured before the keypress.
+    expect(transactions[0].notes).toBe('edited just before applying');
+  });
+
+  it('applies only the newest answer when the same row is refreshed twice', async () => {
+    // Two edits in one tick kick off two effects requests for the same row.
+    // The first is superseded before its work starts: it must not spend a
+    // network call, and only the second answer may change the effects.
+    const { result } = await renderReview();
+    const key = result.current.state?.rows[0].previewKey;
+    expect(key).toBeDefined();
+
+    sendMock.mockImplementation((async (name: string, args: unknown) => {
+      switch (name) {
+        case 'payees-get':
+          return PAYEES;
+        case 'accounts-get':
+          return ACCOUNTS;
+        case 'rules-get':
+          return RULES;
+        case 'get-categories':
+          return CATEGORIES;
+        case 'transactions-parse-file':
+          return PARSED;
+        case 'query':
+          return { data: [], dependencies: [] };
+        case 'transactions-import': {
+          if ((args as { isPreview?: boolean })?.isPreview === true) {
+            const transactions = (
+              args as { transactions?: { notes?: string }[] }
+            ).transactions;
+            // The first edit's answer is deliberately DIFFERENT, so a
+            // stale answer landing would be visible in the effects.
+            const category =
+              transactions?.[0]?.notes === 'second edit' ? 'c-new' : 'c-old';
+            return {
+              updatedPreview: [],
+              added: [],
+              updated: [],
+              errors: [],
+              ruledTransactions: [
+                {
+                  _previewKey: key,
+                  _appliedRules: [{ id: 'rule-1', fields: ['category'] }],
+                  category,
+                  date: '2026-09-07',
+                  amount: -2500,
+                },
+              ],
+            };
+          }
+          return {
+            updatedPreview: [],
+            added: [{ id: 'trx-1' }],
+            updated: [],
+            errors: [],
+          };
+        }
+        default:
+          throw new Error(`unexpected send: ${name}`);
+      }
+    }) as never);
+
+    sendMock.mockClear();
+    act(() => {
+      result.current.edit(0, { memo: 'first edit' });
+      result.current.edit(0, { memo: 'second edit' });
+    });
+
+    await waitFor(() =>
+      expect(result.current.ruleEffects.get(key!)?.get('category')?.value).toBe(
+        'c-new',
+      ),
+    );
+
+    const previews = sendMock.mock.calls.filter(
+      call => call[0] === 'transactions-import' && call[1]?.isPreview === true,
+    );
+    // The superseded request skipped its network call entirely.
+    expect(previews).toHaveLength(1);
+  });
 });

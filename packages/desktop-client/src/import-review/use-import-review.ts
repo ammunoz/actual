@@ -561,14 +561,20 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
    * being written — a row accepted in that time is work, and the
    * re-resolve would throw it away.
    *
-   * The ref is kept in step by an effect, which runs after every
-   * change. The re-resolve happens at the end of a network round trip,
-   * so the ref is up to date by then.
+   * Every write goes through `commitState`, which assigns the ref
+   * synchronously before calling `setState`. There is deliberately NO
+   * passive effect copying `state` into the ref: a commit landing between
+   * render and effect flush would revert the ref to an older value, and
+   * `apply` (which reads the ref after awaiting the effects refresh) must
+   * see the edit the user just made rather than the last rendered state.
    */
   const stateRef = useRef<ImportPreviewState | null>(null);
-  useEffect(() => {
-    stateRef.current = state;
-  }, [state]);
+
+  /** Set the review state, and make it visible to same-tick readers. */
+  const commitState = useCallback((next: ImportPreviewState | null) => {
+    stateRef.current = next;
+    setState(next);
+  }, []);
 
   // The cursor is in a ref as well as in state.
   //
@@ -747,6 +753,23 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
    * depend on the payee the user picked).
    */
   const [ruleEffects, setRuleEffects] = useState<RuleEffects>(EMPTY_EFFECTS);
+
+  /**
+   * The newest rule effects, readable without waiting for a redraw.
+   *
+   * The effects are refreshed fire-and-forget after an edit, an undo or a
+   * rule write. `apply` can be invoked in the same tick, before React has
+   * rendered the state update, so it reads the ref rather than the state
+   * captured in its closure. The ref is assigned whenever the state is set.
+   */
+  const ruleEffectsRef = useRef<RuleEffects>(EMPTY_EFFECTS);
+
+  /**
+   * The outstanding effects refreshes, chained so `apply` can await all of
+   * them. A rejected refresh must not poison the chain: a later one still
+   * runs, and a later `apply` still waits for it.
+   */
+  const effectsInFlightRef = useRef<Promise<void>>(Promise.resolve());
 
   const [matchedTransactionIds, setMatchedTransactionIds] = useState<
     ReadonlyMap<string, string>
@@ -1051,44 +1074,64 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
    * so asking about the whole file would be the same answer, more slowly.
    */
   const refreshEffectsFor = useCallback(
-    async (rows: readonly PreviewRow[]) => {
-      if (rows.length === 0) return;
+    (rows: readonly PreviewRow[]): Promise<void> => {
+      if (rows.length === 0) return Promise.resolve();
 
+      // Claim the request NOW, before the work is queued. If a newer
+      // refresh for the same row is requested while this one waits its
+      // turn, that row's id is overwritten here and this answer is
+      // recognised as stale when it finally arrives.
       const request = ++effectsRequestSeqRef.current;
       for (const row of rows) {
         effectsRequestsRef.current.set(rowKey(row), request);
       }
 
-      try {
-        const preview = await send('transactions-import', {
-          accountId,
-          transactions: buildPreviewPayload(
-            { rows, trustLevel: trustLevelRef.current },
-            {
-              accountId,
-              payees: payeeRefs(payees),
-              categories: categories.map(category => ({ id: category.id })),
-            },
-          ) as ImportTransactionEntity[],
-          isPreview: true,
-        });
+      const work = async () => {
+        // Coalesce: if every row has already been asked about again, this
+        // whole request is superseded — do not spend a network round trip
+        // on an answer nobody will use. This also keeps `apply`'s wait
+        // bounded to the newest requests instead of a queue of old ones.
+        if (
+          rows.every(
+            row => effectsRequestsRef.current.get(rowKey(row)) !== request,
+          )
+        ) {
+          return;
+        }
 
-        // The rows whose answer is stale: a newer request for one of them
-        // has been sent since, so this answer is not the newest one.
-        const stale = new Set(
-          rows
-            .filter(
-              row => effectsRequestsRef.current.get(rowKey(row)) !== request,
-            )
-            .map(row => rowKey(row)),
-        );
+        try {
+          const preview = await send('transactions-import', {
+            accountId,
+            transactions: buildPreviewPayload(
+              { rows, trustLevel: trustLevelRef.current },
+              {
+                accountId,
+                payees: payeeRefs(payees),
+                categories: categories.map(category => ({ id: category.id })),
+              },
+            ) as ImportTransactionEntity[],
+            isPreview: true,
+          });
 
-        const effects = ruleEffectsFor(preview.ruledTransactions ?? [], {
-          matchedRowKeys: new Set(matchedRef.current.keys()),
-        });
+          // The rows whose answer is stale: a newer request for one of
+          // them has been sent since, so this answer is not the newest
+          // one.
+          const stale = new Set(
+            rows
+              .filter(
+                row => effectsRequestsRef.current.get(rowKey(row)) !== request,
+              )
+              .map(row => rowKey(row)),
+          );
 
-        setRuleEffects(current => {
-          const next = new Map(current);
+          const effects = ruleEffectsFor(preview.ruledTransactions ?? [], {
+            matchedRowKeys: new Set(matchedRef.current.keys()),
+          });
+
+          // Compute the next effects OUTSIDE the state updater: the ref is
+          // assigned here so `apply` can read the newest effects in the
+          // same tick, and a state updater must stay a pure function.
+          const next = new Map(ruleEffectsRef.current);
           // The rows that were asked about are REPLACED, not merged: a
           // row that used to be ruled and no longer is must lose its
           // lock. Merging would keep the old entry, and the apply step
@@ -1103,33 +1146,40 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
             if (stale.has(key)) continue;
             next.set(key, rowEffects);
           }
-          return next;
-        });
+          ruleEffectsRef.current = next;
+          setRuleEffects(next);
 
-        // A rule can CREATE a payee, and the preview is where it is
-        // created — so the payee list the review holds is a moment out of
-        // date. The list is read again when the preview named a payee
-        // the review does not know.
-        const known = new Set(payees.map(payee => payee.id));
-        const unknown = (preview.ruledTransactions ?? []).some(
-          trans => typeof trans.payee === 'string' && !known.has(trans.payee),
-        );
-        if (unknown) {
-          const fresh = await send('payees-get');
-          setPayees(
-            fresh.map(payee => ({
-              id: payee.id,
-              name: payee.name,
-              transferAcct: payee.transfer_acct,
-            })),
+          // A rule can CREATE a payee, and the preview is where it is
+          // created — so the payee list the review holds is a moment out
+          // of date. The list is read again when the preview named a
+          // payee the review does not know.
+          const known = new Set(payees.map(payee => payee.id));
+          const unknown = (preview.ruledTransactions ?? []).some(
+            trans => typeof trans.payee === 'string' && !known.has(trans.payee),
           );
+          if (unknown) {
+            const fresh = await send('payees-get');
+            setPayees(
+              fresh.map(payee => ({
+                id: payee.id,
+                name: payee.name,
+                transferAcct: payee.transfer_acct,
+              })),
+            );
+          }
+        } catch (err) {
+          // The preview refuses some rows — a transfer whose target has
+          // no transfer payee. Such a row cannot be imported either way,
+          // and the apply step says so. The review carries on.
+          console.error('The rules could not be read for the row:', err);
         }
-      } catch (err) {
-        // The preview refuses some rows — a transfer whose target has no
-        // transfer payee. Such a row cannot be imported either way, and
-        // the apply step says so. The review carries on.
-        console.error('The rules could not be read for the row:', err);
-      }
+      };
+
+      // Chain every refresh so `apply` can await all of them, and so a
+      // rejection in one does not poison the chain for the next one.
+      const chained = effectsInFlightRef.current.then(work, work);
+      effectsInFlightRef.current = chained;
+      return chained;
     },
     [accountId, categories, payees],
   );
@@ -1267,7 +1317,7 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
         setOfxIdentities(saved.ofxIdentities ?? []);
         ofxIdentitiesRef.current = saved.ofxIdentities ?? [];
         const state = sessionToPreviewState(saved);
-        setState(state);
+        commitState(state);
         setTrustLevelState(saved.trustLevel);
         // The cursor has to be a row of THIS review: the session may
         // have been saved from a review with more rows.
@@ -1332,8 +1382,9 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
         }
 
         setMatchedTransactionIds(matched);
+        ruleEffectsRef.current = effects;
         setRuleEffects(effects);
-        setState(finalState);
+        commitState(finalState);
 
         setStatus('reviewing');
       } catch (err) {
@@ -1547,8 +1598,9 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
         // until the review is ready, so the rows were never visible
         // before the answers arrived.
         setMatchedTransactionIds(matched);
+        ruleEffectsRef.current = effects;
         setRuleEffects(effects);
-        setState(final);
+        commitState(final);
         setCursor(0);
 
         setStatus('reviewing');
@@ -1572,6 +1624,7 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
     session,
     lookupMatches,
     resolveOptsFor,
+    commitState,
     setCursor,
     // The cache never changes, but the effect clears it, so it is a
     // dependency the rule asks for.
@@ -1742,10 +1795,11 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
    * undone.
    *
    * The snapshot is skipped when the top of the stack already holds this
-   * state. That is what makes it safe to call from inside a state
-   * updater: an updater that runs twice — React may do that — records the
-   * same change once, because the second run sees the state it just
-   * recorded.
+   * state. Several actions can be dispatched in one tick — two edits in
+   * the same keypress handler, or a re-run under StrictMode — and without
+   * the guard they would each snapshot the same state: one undo would
+   * then appear to do nothing, because it only walked back to an
+   * identical state.
    */
   const pushUndo = useCallback(
     (current: ImportPreviewState, cursor: number): UndoSnapshot | undefined => {
@@ -1771,39 +1825,37 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
       // the snapshot has to record where the user was, not where the
       // cursor ended up.
       const cursor = focusedIndexRef.current;
-      setState(current => {
-        if (!current) return current;
-        const row = current.rows[index];
-        if (!row) return current;
-        pushUndo(current, cursor);
-        return applyDecision(current, rowKey(row), decision);
-      });
+      const current = stateRef.current;
+      if (!current) return;
+      const row = current.rows[index];
+      if (!row) return;
+      pushUndo(current, cursor);
+      commitState(applyDecision(current, rowKey(row), decision));
     },
-    [pushUndo],
+    [commitState, pushUndo],
   );
 
   const decideAll = useCallback(
     (decision: PreviewDecision) => {
       const cursor = focusedIndexRef.current;
-      setState(current => {
-        if (!current) return current;
-        const pending = current.rows.filter(row => row.decision === 'pending');
-        if (pending.length === 0) return current;
-        // One snapshot for the whole bulk action, so one undo takes it
-        // all back.
-        pushUndo(current, cursor);
-        // The domain's `applyDecision` finds its row by key, so applying
-        // it once per row is quadratic in the number of rows. An import
-        // file has hundreds of rows at most, so this is cheap, and going
-        // around the domain helper would mean duplicating its rules here.
-        let next = current;
-        for (const row of pending) {
-          next = applyDecision(next, rowKey(row), decision);
-        }
-        return next;
-      });
+      const current = stateRef.current;
+      if (!current) return;
+      const pending = current.rows.filter(row => row.decision === 'pending');
+      if (pending.length === 0) return;
+      // One snapshot for the whole bulk action, so one undo takes it
+      // all back.
+      pushUndo(current, cursor);
+      // The domain's `applyDecision` finds its row by key, so applying
+      // it once per row is quadratic in the number of rows. An import
+      // file has hundreds of rows at most, so this is cheap, and going
+      // around the domain helper would mean duplicating its rules here.
+      let next = current;
+      for (const row of pending) {
+        next = applyDecision(next, rowKey(row), decision);
+      }
+      commitState(next);
     },
-    [pushUndo],
+    [commitState, pushUndo],
   );
   const edit = useCallback(
     (index: number, edits: PreviewEdits, opts?: EditOptions) => {
@@ -1811,48 +1863,45 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
       // The row as the user sees it. The state ref is kept in step with
       // what is on screen, and the row the user is editing IS the one on
       // screen.
-      const edited = stateRef.current?.rows[index];
-      setState(current => {
-        if (!current) return current;
-        const row = current.rows[index];
-        if (!row) return current;
-        pushUndo(current, cursor);
-        // Remember that the user touched this row, so the apply step can
-        // update the matched transaction in place.
-        editedRowKeys.current = new Set([
-          ...editedRowKeys.current,
-          rowKey(row),
-        ]);
+      const current = stateRef.current;
+      const edited = current?.rows[index];
+      if (!current || !edited) return;
+      pushUndo(current, cursor);
+      // Remember that the user touched this row, so the apply step can
+      // update the matched transaction in place.
+      editedRowKeys.current = new Set([
+        ...editedRowKeys.current,
+        rowKey(edited),
+      ]);
 
-        // The user picked a payee for a vendor string the budget does not
-        // know. Remembering that is what the vendor map is for: the next
-        // import of the same file resolves to the same payee without
-        // asking.
-        const chosenId = opts?.chosenPayeeId;
-        if (chosenId) {
-          const payee = payees.find(candidate => candidate.id === chosenId);
-          const raw = row.payeeRaw.trim();
-          if (
-            payee &&
-            raw.length > 0 &&
-            normalizePayeeName(raw) !== normalizePayeeName(payee.name)
-          ) {
-            vendorChoices.current.set(rowKey(row), { raw, payeeId: chosenId });
-          }
+      // The user picked a payee for a vendor string the budget does not
+      // know. Remembering that is what the vendor map is for: the next
+      // import of the same file resolves to the same payee without
+      // asking.
+      const chosenId = opts?.chosenPayeeId;
+      if (chosenId) {
+        const payee = payees.find(candidate => candidate.id === chosenId);
+        const raw = edited.payeeRaw.trim();
+        if (
+          payee &&
+          raw.length > 0 &&
+          normalizePayeeName(raw) !== normalizePayeeName(payee.name)
+        ) {
+          vendorChoices.current.set(rowKey(edited), { raw, payeeId: chosenId });
         }
+      }
 
-        return updateEdits(current, rowKey(row), edits);
-      });
+      // Commit synchronously: `apply` in the same tick reads the ref, not
+      // the state the last render captured.
+      commitState(updateEdits(current, rowKey(edited), edits));
 
       // A rule's outcome can depend on what the user just changed: a rule
       // that says "this payee is this category" fires on the payee. So the
       // engine is asked again about this row — otherwise a rule that
       // starts to apply would go on discarding the user's edit in silence.
-      if (edited) {
-        void refreshEffectsFor([{ ...edited, edits }]);
-      }
+      void refreshEffectsFor([{ ...edited, edits }]);
     },
-    [pushUndo, payees, refreshEffectsFor],
+    [commitState, pushUndo, payees, refreshEffectsFor],
   );
 
   const isAlreadyImported = useCallback(
@@ -1908,7 +1957,7 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
     // points at a transaction it no longer matches would have that
     // transaction edited.
     setMatchedTransactionIds(last.matchedTransactionIds);
-    setState(last.state);
+    commitState(last.state);
     // The cursor goes back to where it was. Accepting a row moves it on,
     // so without this the undo leaves the user looking at the next row
     // while the row they undid is off screen.
@@ -1921,16 +1970,18 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
     // a rule that fired on the restored rows may not fire on the ones the
     // undo threw away, and the lock has to follow.
     void refreshEffectsFor(last.state.rows);
-  }, [refreshEffectsFor, setCursor]);
+  }, [commitState, refreshEffectsFor, setCursor]);
 
-  const setTrustLevel = useCallback((level: TrustLevel) => {
-    // The trust level only feeds the gate matrix, so it is applied to the
-    // existing state. Re-parsing would discard the user's decisions.
-    setTrustLevelState(level);
-    setState(currentState =>
-      currentState ? withTrustLevel(currentState, level) : currentState,
-    );
-  }, []);
+  const setTrustLevel = useCallback(
+    (level: TrustLevel) => {
+      // The trust level only feeds the gate matrix, so it is applied to the
+      // existing state. Re-parsing would discard the user's decisions.
+      setTrustLevelState(level);
+      const current = stateRef.current;
+      if (current) commitState(withTrustLevel(current, level));
+    },
+    [commitState],
+  );
 
   // The vendor map changed: resolve the rows again.
   //
@@ -1944,6 +1995,11 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
     // the map itself, and resolving again then would be work for a
     // review that is closing.
     if (!state || applyingRef.current) return;
+    // Read the synchronous truth, not the `state` that triggered this
+    // effect: an edit committed between render and effect flush would
+    // otherwise be lost from the re-resolved rows.
+    const current = stateRef.current;
+    if (!current) return;
     // The rows were resolved with this map already.
     if (resolvedMapRawRef.current === vendorMapRaw) return;
 
@@ -1951,12 +2007,12 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
 
     const next = rebuildPreviewState({
       base: baseRows.current,
-      previous: state,
+      previous: current,
       trustLevel: trustLevelRef.current,
       resolveOpts: resolveOptsFor(payees, accounts),
     });
-    setState(next);
-  }, [accounts, payees, resolveOptsFor, state, vendorMapRaw]);
+    commitState(next);
+  }, [accounts, commitState, payees, resolveOptsFor, state, vendorMapRaw]);
 
   /**
    * Create a rule, or amend the one that already says it.
@@ -2078,7 +2134,7 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
           trustLevel: trustLevelRef.current,
           resolveOpts: resolveOptsFor(payeeList, accounts),
         });
-        setState(next);
+        commitState(next);
 
         // The rules changed, so what they do to each row has to be asked
         // for again. This is the whole point of writing a rule: the row
@@ -2101,7 +2157,7 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
           ruleWriteRef.current = false;
         });
     },
-    [accounts, fuzzyCache, refreshEffectsFor, resolveOptsFor],
+    [accounts, commitState, fuzzyCache, refreshEffectsFor, resolveOptsFor],
   );
 
   const apply = useCallback(async (): Promise<boolean> => {
@@ -2111,16 +2167,40 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
     // without a FITID has no dedup key to protect it.
     if (applyingRef.current) return false;
     // There is nothing to apply before the file has been parsed, or after
-    // parsing failed.
-    if (!state) return false;
+    // parsing failed. The ref is the synchronous truth: an edit in the
+    // same tick as this keypress has already been committed to it.
+    if (!stateRef.current) return false;
     applyingRef.current = true;
 
     setStatus('applying');
     setError(null);
 
     let didChange = false;
+    // Declared outside the `try`: the success path after the `finally`
+    // writes the maps from the state the user actually reviewed.
+    let liveState: ImportPreviewState;
+    // A successful apply that changed the budget navigates away. The
+    // reentrancy guard must STAY latched in that case: a second Ctrl+S in
+    // the gap before the navigation would re-run apply on the same state
+    // and import the rows twice. Failure and no-change paths release it so
+    // the user can retry.
+    let latched = false;
 
     try {
+      // An edit, an undo or a rule write can kick off a fire-and-forget
+      // effects refresh. A keypress right after one of those must use the
+      // refreshed effects, not the state the apply closure captured, so
+      // every refresh still in flight is awaited first.
+      await effectsInFlightRef.current;
+
+      // Read the state AFTER the wait: an edit/undo/rule write that
+      // happened just before the keypress is committed to the ref
+      // synchronously, so the payload, the split reconciliation and the
+      // maps written on success all describe what the user actually saw.
+      const currentState = stateRef.current;
+      if (!currentState) return false;
+      liveState = currentState;
+
       const livePayeeNames = new Set(
         payees.map(payee => normalizePayeeName(payee.name)),
       );
@@ -2135,12 +2215,12 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
       // report success. The reconciliation does what upstream's own
       // desktop UI does when a split is edited: it rewrites the legs and
       // sends the difference.
-      const splitRows = state.rows.filter(row => {
+      const splitRows = liveState.rows.filter(row => {
         if (!isSplitRow(row.edits)) return false;
         // A row that is thrown away, or that the gate holds back, does
         // not land at all, so it cannot lose a split.
         if (row.decision === 'drop') return false;
-        const evaluation = evaluateRow(row, state.trustLevel, {
+        const evaluation = evaluateRow(row, liveState.trustLevel, {
           livePayeeNames,
         });
         if (!evaluation.willImport) return false;
@@ -2160,7 +2240,7 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
       //
       // Every row of the file goes into the account the review was opened
       // for, so there is one payload.
-      const { updates } = buildUpdatePayload(state, {
+      const { updates } = buildUpdatePayload(liveState, {
         accountId,
         matchedTransactionIds,
         payees: payeeRefs(payees),
@@ -2180,14 +2260,16 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
         updatedRowKeys.add(rowKey(row));
       }
 
-      const payload = buildApplyPayload(state, {
+      const payload = buildApplyPayload(liveState, {
         accountId,
         payees: payeeRefs(payees),
         categories: categories.map(c => ({ id: c.id })),
         updatedRowKeys,
         // A field a rule controls goes out with the RULE's value, so the
-        // payload agrees with what the review showed.
-        ruleEffects,
+        // payload agrees with what the review showed. Read the ref, not
+        // the state captured in the closure: an edit just before the
+        // apply may have refreshed the effects without a redraw yet.
+        ruleEffects: ruleEffectsRef.current,
       });
 
       // ---- Phase 2: write -------------------------------------------
@@ -2249,11 +2331,14 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
         // so this is a SUCCESS, not a failure with nothing to do.
         setStatus('reviewing');
         if (didChange) {
-          writeVendorMap(state);
+          writeVendorMap(liveState);
           writeIdentityMap();
           // The work is in the budget now, so there is nothing left to
           // pick up later.
           clearFromStore();
+          // The page is about to navigate away: keep the guard latched so
+          // a second Ctrl+S in the gap cannot import the same rows again.
+          latched = true;
           onImported?.(true);
           return true;
         }
@@ -2355,6 +2440,10 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
       // — not from the absence of errors. A payload of only dropped rows
       // imports nothing.
       didChange = didChange || added.length > 0 || updated.length > 0;
+      // The success path below navigates away. Latch the guard here so the
+      // `finally` keeps it set: a second Ctrl+S in the gap would import the
+      // same rows twice.
+      latched = didChange;
     } catch (err) {
       setStatus('reviewing');
       // A split that does not fit its row is reported in the user's
@@ -2373,7 +2462,9 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
       setError(err instanceof Error ? err.message : t('The import failed'));
       return false;
     } finally {
-      applyingRef.current = false;
+      // Only release the guard when nothing was written. A successful,
+      // changing apply keeps it latched until the page navigates away.
+      if (!latched) applyingRef.current = false;
     }
 
     setStatus('reviewing');
@@ -2384,7 +2475,7 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
       // The map is written HERE and not while the review is open: writing
       // the preference re-parses the file and throws away the very
       // decisions that produced the entries.
-      writeVendorMap(state);
+      writeVendorMap(liveState);
       writeIdentityMap();
       onImported?.(true);
       return true;
@@ -2404,8 +2495,6 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
     dispatch,
     matchedTransactionIds,
     reconcileSplits,
-    ruleEffects,
-    state,
     payees,
     onImported,
     t,
