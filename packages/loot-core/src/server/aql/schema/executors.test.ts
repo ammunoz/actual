@@ -165,6 +165,47 @@ describe('transaction executors', () => {
     );
   });
 
+  it('finds a split parent by imported_id with `splits: all` and `is_child: false`', async () => {
+    // The import review looks up already-imported transactions by FITID.
+    // A split parent carries the FITID, and the default `inline` shape
+    // hides parents, so the lookup asks for `all` and excludes children.
+    // The account has to exist: the view selects it through a join.
+    await db.insertAccount({ id: 'acct', name: 'Checking' });
+    await insertTransactions([
+      {
+        id: 'parent',
+        account: 'acct',
+        amount: -1000,
+        date: '2020-01-01',
+        imported_id: 'FITID-1',
+        is_parent: true,
+      },
+      {
+        id: 'child',
+        account: 'acct',
+        amount: -1000,
+        date: '2020-01-01',
+        imported_id: 'FITID-1',
+        is_child: true,
+        parent_id: 'parent',
+      },
+    ]);
+
+    const { data } = await aqlQuery(
+      q('transactions')
+        .filter({
+          account: { $oneof: ['acct'] },
+          imported_id: { $oneof: ['FITID-1'] },
+          is_child: false,
+        })
+        .select(['id', 'imported_id', 'account'])
+        .options({ splits: 'all' })
+        .serialize(),
+    );
+
+    expect(data.map(t => t.id)).toEqual(['parent']);
+  });
+
   it('queries with `splits: none` returns only parents', async () => {
     await fc.assert(
       fc.asyncProperty(

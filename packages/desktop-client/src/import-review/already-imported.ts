@@ -95,10 +95,23 @@ export async function findImportedTransactions(opts: {
   const accounts = opts.accountId ? [opts.accountId] : [];
   if (ids.length === 0 || accounts.length === 0) return new Map();
 
+  // `splits: 'all'` is essential here. The default `inline` shape filters
+  // out split PARENTS (`is_parent = 1`), and it is the parent that carries
+  // the FITID when an already-imported transaction was turned into a split.
+  // Without this option such a transaction is invisible to the lookup and
+  // the review silently loses track of it. Children are excluded
+  // explicitly: a child is never the transaction the import updates, so a
+  // child that somehow carried the FITID must not be picked over its
+  // parent by the "first wins" rule below.
   const { data } = await aqlQuery(
     q('transactions')
-      .filter({ account: { $oneof: accounts }, imported_id: { $oneof: ids } })
-      .select(['id', 'imported_id', 'account']),
+      .filter({
+        account: { $oneof: accounts },
+        imported_id: { $oneof: ids },
+        is_child: false,
+      })
+      .select(['id', 'imported_id', 'account'])
+      .options({ splits: 'all' }),
   );
 
   const found = new Map<string, Map<string, string>>();
