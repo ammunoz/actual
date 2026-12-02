@@ -32,10 +32,13 @@ function child(overrides: Partial<TransactionEntity> = {}): TransactionEntity {
   };
 }
 
+const LIVE_CATEGORIES = new Set(['c-1', 'c-2']);
+
 describe('buildSplitReconciliation', () => {
   it('creates the legs of a transaction that is not a split yet', () => {
     const reconciliation = buildSplitReconciliation({
       parent: parent(),
+      liveCategoryIds: LIVE_CATEGORIES,
       children: [],
       legs: [
         { amountCents: -1500, categoryId: 'c-1' },
@@ -60,6 +63,7 @@ describe('buildSplitReconciliation', () => {
   it('turns the transaction into a split', () => {
     const reconciliation = buildSplitReconciliation({
       parent: parent({ category: 'c-old' }),
+      liveCategoryIds: LIVE_CATEGORIES,
       children: [],
       legs: [{ amountCents: -2500, categoryId: 'c-1' }],
     });
@@ -80,6 +84,7 @@ describe('buildSplitReconciliation', () => {
     // its id — and anything the user put on it survives.
     const reconciliation = buildSplitReconciliation({
       parent: parent(),
+      liveCategoryIds: LIVE_CATEGORIES,
       children: [
         child({ id: 'child-1', sort_order: -1 }),
         child({ id: 'child-2', sort_order: -2 }),
@@ -107,6 +112,7 @@ describe('buildSplitReconciliation', () => {
   it('deletes the legs that are gone', () => {
     const reconciliation = buildSplitReconciliation({
       parent: parent(),
+      liveCategoryIds: LIVE_CATEGORIES,
       children: [
         child({ id: 'child-1', sort_order: -1 }),
         child({ id: 'child-2', sort_order: -2 }),
@@ -120,6 +126,7 @@ describe('buildSplitReconciliation', () => {
   it('adds the legs that are new', () => {
     const reconciliation = buildSplitReconciliation({
       parent: parent(),
+      liveCategoryIds: LIVE_CATEGORIES,
       children: [child({ id: 'child-1' })],
       legs: [
         { amountCents: -1500, categoryId: 'c-1' },
@@ -139,8 +146,25 @@ describe('buildSplitReconciliation', () => {
     // inherit the parent's category.
     const reconciliation = buildSplitReconciliation({
       parent: parent({ category: 'c-parent' }),
+      liveCategoryIds: LIVE_CATEGORIES,
       children: [],
       legs: [{ amountCents: -2500 }],
+    });
+
+    expect(reconciliation.added[0]).toEqual(
+      expect.objectContaining({ category: null }),
+    );
+  });
+
+  it('drops a category id that no longer exists', () => {
+    // A category deleted since the review was built cannot be written to
+    // a leg. It is cleared rather than carried, just as it is on the
+    // insert path.
+    const reconciliation = buildSplitReconciliation({
+      parent: parent(),
+      liveCategoryIds: LIVE_CATEGORIES,
+      children: [],
+      legs: [{ amountCents: -2500, categoryId: 'c-deleted' }],
     });
 
     expect(reconciliation.added[0]).toEqual(
@@ -151,6 +175,7 @@ describe('buildSplitReconciliation', () => {
   it('the parent adds up to the legs', () => {
     const reconciliation = buildSplitReconciliation({
       parent: parent(),
+      liveCategoryIds: LIVE_CATEGORIES,
       children: [],
       legs: [
         { amountCents: -1500, categoryId: 'c-1' },
@@ -168,6 +193,7 @@ describe('buildSplitReconciliation', () => {
       parent: parent({
         error: { type: 'SplitTransactionError', version: 1, difference: -100 },
       }),
+      liveCategoryIds: LIVE_CATEGORIES,
       children: [],
       legs: [{ amountCents: -2500, categoryId: 'c-1' }],
     });

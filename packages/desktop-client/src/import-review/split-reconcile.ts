@@ -102,6 +102,25 @@ export function validateMatchedSplit(opts: {
 }
 
 /**
+ * A split leg's category as it may be written: the chosen id when the
+ * budget still has it, otherwise `null`.
+ *
+ * `null` rather than "no key": upstream's `makeChild` decides
+ * inherit-vs-override with `"category" in data`, so a leg must always
+ * carry the key or it would inherit the parent's category. Shared by the
+ * insert path (`buildApplyPayload`) and the reconciliation below so the
+ * two cannot drift apart.
+ */
+export function liveLegCategory(
+  categoryId: string | undefined,
+  liveCategoryIds: ReadonlySet<string>,
+): string | null {
+  return categoryId !== undefined && liveCategoryIds.has(categoryId)
+    ? categoryId
+    : null;
+}
+
+/**
  * Pure: what has to change for a split to become these legs.
  *
  * `parent` is the transaction the row matched, and `children` are the legs
@@ -114,6 +133,8 @@ export function buildSplitReconciliation(opts: {
   children: readonly TransactionEntity[];
   /** The legs the review wants. */
   legs: readonly PreviewSplitLeg[];
+  /** Live categories, used to drop a category id that no longer exists. */
+  liveCategoryIds: ReadonlySet<string>;
 }): SplitReconciliation {
   const { parent, legs } = opts;
   const children = [...opts.children].sort(bySortOrder);
@@ -133,9 +154,11 @@ export function buildSplitReconciliation(opts: {
     // review shows. A leg that keeps its old number could sort in the
     // wrong place once another leg is gone: the first leg of a split is
     // the one with the highest number, and the numbers count down.
+    // A category deleted since it was chosen is dropped, exactly as on
+    // the insert path: the dead id would point the leg at nothing.
     const data = {
       amount: leg.amountCents,
-      category: leg.categoryId ?? null,
+      category: liveLegCategory(leg.categoryId, opts.liveCategoryIds),
       sort_order: -(index + 1),
     };
 
