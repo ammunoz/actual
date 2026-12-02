@@ -101,8 +101,21 @@ const INITIAL_TEXT: Readonly<
   payee: row => row.edits.payeeCanonical ?? row.payeeCanonical ?? '',
   category: (_row, ctx) => ctx.categoryName ?? '',
   memo: row => row.edits.memo ?? row.memo ?? '',
-  amount: row =>
-    integerToAmount(row.edits.amountCents ?? row.amountCents).toFixed(2),
+  amount: row => {
+    // A row whose file amount was unusable carries amountCents 0 and an
+    // amount-mismatch hard-block flag. Showing "0.00" would let the user
+    // confirm it unchanged (or by blurring the field) and clear the flag,
+    // importing a $0 transaction. Start empty instead: an empty amount is
+    // refused by parseAmountText, so the user must type one. An explicit
+    // edit — even an explicitly typed 0 — is the user's choice and wins.
+    if (
+      row.edits.amountCents === undefined &&
+      row.flags?.some(flag => flag.kind === 'amount-mismatch')
+    ) {
+      return '';
+    }
+    return integerToAmount(row.edits.amountCents ?? row.amountCents).toFixed(2);
+  },
   date: row => row.edits.date ?? row.date,
 });
 
