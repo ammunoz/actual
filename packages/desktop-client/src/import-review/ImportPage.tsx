@@ -493,6 +493,9 @@ export function ImportPage({
   // the help, or the confirmation.
   const [pane, setPane] = useState<PaneMode>(null);
   const [leaveModalOpen, setLeaveModalOpen] = useState(false);
+  // A refusal to save is shown INSIDE the leave dialog. The page's own
+  // notice renders behind the modal, where the user cannot see it.
+  const [leaveModalError, setLeaveModalError] = useState<string | null>(null);
   // When an apply pushes another modal (e.g. "merge unused payees"), leave
   // the review hidden but stay on the page: navigating would close that
   // modal through `Modals.tsx` and lose the user's pending question.
@@ -573,6 +576,22 @@ export function ImportPage({
    * action, and a scroll would take the target out from under it.
    */
   const focusGrid = () => gridRef.current?.focus({ preventScroll: true });
+
+  // The leave dialog holds the focus while it is up. When it closes on
+  // "Keep reviewing", the focused button unmounts and the focus falls to
+  // the body. The ref remembers that the user stayed, so the grid is
+  // focused only after the modal has gone — and not when we leave the
+  // review via Save or Discard.
+  const keepGridRefocusRef = useRef(false);
+  useEffect(() => {
+    if (!leaveModalOpen && keepGridRefocusRef.current) {
+      keepGridRefocusRef.current = false;
+      // The same call as `focusGrid`, inlined: `focusGrid` is a new
+      // function every render, so depending on it would re-run this
+      // effect each render (the lint rule rejects it).
+      gridRef.current?.focus({ preventScroll: true });
+    }
+  }, [leaveModalOpen, gridRef]);
 
   // As a modal the review trapped Tab inside the dialog. On a page, Tab
   // would otherwise walk out into the sidebar while a row is under the
@@ -1744,13 +1763,16 @@ export function ImportPage({
     // saveSession refuses an oversized session; in that case it is better
     // to stay on the page and say so than to leave with nothing saved.
     if (!review.saveSession()) {
-      setNotice(
+      // Say so INSIDE the dialog: the page notice is behind the modal, so
+      // the user would never see why nothing happened.
+      setLeaveModalError(
         t('This review is too big to save. Apply it, or throw it away.'),
       );
       return false;
     }
     // The session is already saved; do not write it again on unmount.
     finishAutosave();
+    setLeaveModalError(null);
     setLeaveModalOpen(false);
     closeReview();
     return true;
@@ -1763,6 +1785,7 @@ export function ImportPage({
     finishAutosave();
     review.close();
     clearSession();
+    setLeaveModalError(null);
     setLeaveModalOpen(false);
     closeReview();
     return true;
@@ -1791,10 +1814,20 @@ export function ImportPage({
    */
   const requestClose = () => {
     if (review.unsavedWork.hasWork) {
+      // A refusal belongs to the attempt that caused it. Do not carry a
+      // stale "too big to save" into a fresh leave dialog.
+      setLeaveModalError(null);
       setLeaveModalOpen(true);
       return;
     }
     confirmClose();
+  };
+
+  /** Stay on the review, handing the keyboard back to the grid. */
+  const keepReviewing = () => {
+    keepGridRefocusRef.current = true;
+    setLeaveModalError(null);
+    setLeaveModalOpen(false);
   };
 
   /**
@@ -3939,9 +3972,10 @@ export function ImportPage({
         <LeaveImportModal
           decided={review.unsavedWork.decided}
           edited={review.unsavedWork.edited}
-          onKeep={() => setLeaveModalOpen(false)}
+          onKeep={keepReviewing}
           onSaveAndLeave={saveAndLeave}
           onDiscardAndLeave={discardAndLeave}
+          error={leaveModalError ?? undefined}
         />
       ) : null}
     </>
