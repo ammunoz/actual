@@ -181,12 +181,55 @@ export function isUsableSession(value: unknown): value is ImportReviewSession {
   if (session.v !== SESSION_VERSION) return false;
   if (typeof session.accountId !== 'string') return false;
   if (typeof session.filename !== 'string') return false;
+  // The fingerprint tells two sessions apart in the resume list; a missing
+  // one would make every put-aside review look the same. `savedAt` is shown
+  // to the user as the time the work was saved, so it must be a real date.
+  if (typeof session.fingerprint !== 'string') return false;
+  if (
+    typeof session.savedAt !== 'string' ||
+    Number.isNaN(Date.parse(session.savedAt))
+  ) {
+    return false;
+  }
   if (!Array.isArray(session.rows)) return false;
   if (!Array.isArray(session.editedRowKeys)) return false;
   if (!Array.isArray(session.vendorChoices)) return false;
   if (!Array.isArray(session.ofxIdentities)) return false;
   if (!session.ofxIdentities.every(id => typeof id === 'string')) return false;
-  if (typeof session.focusedIndex !== 'number') return false;
+  // A cursor that is not a non-negative integer would put the resumed
+  // review on a row that does not exist (or nowhere at all). JSON can carry
+  // `NaN`, `Infinity` and fractions as `null`/numbers, so check the value,
+  // not just its type.
+  if (
+    typeof session.focusedIndex !== 'number' ||
+    !Number.isInteger(session.focusedIndex) ||
+    session.focusedIndex < 0
+  ) {
+    return false;
+  }
+  // Each edited key is a ROW KEY. A non-string would be a key the review
+  // could never match, so the edit would be silently lost on resume.
+  if (!session.editedRowKeys.every(key => typeof key === 'string')) {
+    return false;
+  }
+  // Each choice is a `[rowKey, { raw, payeeId }]` pair. A malformed entry
+  // would throw when the resumed review reads `raw` or `payeeId`, so reject
+  // the whole session instead of resuming it half-broken.
+  if (
+    !session.vendorChoices.every(
+      entry =>
+        Array.isArray(entry) &&
+        entry.length === 2 &&
+        typeof entry[0] === 'string' &&
+        typeof entry[1] === 'object' &&
+        entry[1] !== null &&
+        !Array.isArray(entry[1]) &&
+        typeof (entry[1] as { raw?: unknown }).raw === 'string' &&
+        typeof (entry[1] as { payeeId?: unknown }).payeeId === 'string',
+    )
+  ) {
+    return false;
+  }
   if (
     session.trustLevel !== 'paranoid' &&
     session.trustLevel !== 'cautious' &&

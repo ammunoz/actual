@@ -122,6 +122,7 @@ import { OFX_IDENTITY_MAP_PREF } from './types';
 import { useCustomSyncedPref } from './use-custom-synced-pref';
 import { useImportReview } from './use-import-review';
 import { storageKey, useImportSession } from './use-import-session';
+import { useReviewAutosave } from './use-review-autosave';
 import { ZoneLabel, ZoneSubhead } from './ZoneLabel';
 
 /**
@@ -433,6 +434,39 @@ export function ImportPage({
     filename,
     session,
   });
+
+  /**
+   * Keep the review on this device as the user works.
+   *
+   * This page is a route, not a modal: a browser Back, a sidebar link or a
+   * reload unmounts it without asking, and there is no data router here to
+   * give us a `useBlocker`. Writing the session as the work happens means
+   * `/import?resume=1` — and the command bar's resume item — can pick the
+   * review back up. Reloads and tab closes get a browser confirmation too.
+   */
+  const autosaveDecision = useMemo(
+    () => ({
+      status: review.status,
+      hasState: review.state !== null,
+      hasWork: review.unsavedWork.hasWork,
+    }),
+    [review.status, review.state, review.unsavedWork.hasWork],
+  );
+  const readStoredSession = useCallback(() => {
+    if (!budgetId) return undefined;
+    try {
+      return readSession(window.localStorage.getItem(storageKey(budgetId)));
+    } catch {
+      return undefined;
+    }
+  }, [budgetId]);
+  const { finish: finishAutosave } = useReviewAutosave({
+    decision: autosaveDecision,
+    saveSession: review.saveSession,
+    readStoredSession,
+    resumedFromStored: session !== undefined,
+  });
+
   const { enableScope, disableScope } = useHotkeysContext();
 
   // The page owns the review's hotkey scope. The Modal wrapper used to do
@@ -476,6 +510,13 @@ export function ImportPage({
   const afterApply = useCallback(
     (didChange: boolean) => {
       if (!didChange) return;
+      // The work is in the budget now. Latch FIRST, then clear the saved
+      // session: the hook only clears it on one branch of apply, and a
+      // normal apply with updates leaves the old session in the slot. An
+      // unmount write after this would put an already-applied review back
+      // in the command bar, where "resume" would import it a second time.
+      finishAutosave();
+      clearSession();
       // Read the stack NOW: the apply may have pushed a question (e.g.
       // merge unused payees) that must survive the review going away.
       if (store.getState().modals.modalStack.length > 0) {
@@ -484,7 +525,7 @@ export function ImportPage({
         closeReview();
       }
     },
-    [store, closeReview],
+    [store, closeReview, finishAutosave, clearSession],
   );
 
   // The `Why?` disclosure belongs to the row under the cursor. It closes
@@ -1708,6 +1749,8 @@ export function ImportPage({
       );
       return false;
     }
+    // The session is already saved; do not write it again on unmount.
+    finishAutosave();
     setLeaveModalOpen(false);
     closeReview();
     return true;
@@ -1715,6 +1758,9 @@ export function ImportPage({
 
   /** Throw the review away, clear any saved copy, then leave. */
   const discardAndLeave = (): boolean => {
+    // Latch before clearing: the unmount write must not resurrect the
+    // session the user just threw away.
+    finishAutosave();
     review.close();
     clearSession();
     setLeaveModalOpen(false);
@@ -1855,6 +1901,8 @@ export function ImportPage({
           );
           break;
         }
+        // Already saved. The unmount write must not repeat it.
+        finishAutosave();
         closeReview();
         break;
       }

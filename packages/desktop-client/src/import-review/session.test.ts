@@ -166,6 +166,64 @@ describe('the session as a string', () => {
     const older = { ...session(), v: 0 };
     expect(isUsableSession(older)).toBe(false);
   });
+
+  it.each([
+    ['a fraction', 1.5],
+    ['a negative index', -1],
+    ['not a number', '0'],
+    ['NaN', NaN],
+  ])('refuses a focused index that is %s', (_label, focusedIndex) => {
+    expect(isUsableSession({ ...session(), focusedIndex })).toBe(false);
+  });
+
+  it('accepts a focused index of zero', () => {
+    expect(isUsableSession({ ...session(), focusedIndex: 0 })).toBe(true);
+  });
+
+  it('refuses an edited key that is not a string', () => {
+    expect(isUsableSession({ ...session(), editedRowKeys: [42] })).toBe(false);
+  });
+
+  it.each([
+    ['a plain object', { 'row-0': { raw: 'x', payeeId: 'p-1' } }],
+    ['a short tuple', [['row-0']]],
+    ['a choice with a non-string key', [[7, { raw: 'x', payeeId: 'p-1' }]]],
+    ['a choice with no value', [['row-0', null]]],
+    ['a choice with a non-string raw', [['row-0', { raw: 7, payeeId: 'p-1' }]]],
+    [
+      'a choice with a non-string payee id',
+      [['row-0', { raw: 'x', payeeId: 7 }]],
+    ],
+  ])('refuses vendor choices that are %s', (_label, vendorChoices) => {
+    expect(isUsableSession({ ...session(), vendorChoices })).toBe(false);
+  });
+
+  it('accepts a well-formed vendor choice', () => {
+    const saved = session({
+      vendorChoices: new Map([['row-0', { raw: 'x', payeeId: 'p-1' }]]),
+    });
+    expect(isUsableSession(JSON.parse(JSON.stringify(saved)))).toBe(true);
+  });
+
+  it.each([undefined, 42, null])(
+    'refuses a fingerprint that is %s',
+    fingerprint => {
+      expect(isUsableSession({ ...session(), fingerprint })).toBe(false);
+    },
+  );
+
+  it.each([undefined, 42, 'not a date', '2026-99-99'])(
+    'refuses a savedAt that is %s',
+    savedAt => {
+      expect(isUsableSession({ ...session(), savedAt })).toBe(false);
+    },
+  );
+
+  it('accepts a valid fingerprint and savedAt', () => {
+    const saved = session({ savedAt: '2026-09-07T12:00:00.000Z' });
+    saved.fingerprint = 'abc123';
+    expect(isUsableSession(saved)).toBe(true);
+  });
 });
 
 describe('sessionToPreviewState', () => {
