@@ -220,20 +220,38 @@ function buildPayload(
     const evaluation = evaluateRow(row, state.trustLevel, { livePayeeNames });
     if (!evaluation.willSend) continue;
 
-    // A transfer the budget cannot honour is not sent at all.
+    // A row the user DROPPED is still sent so it takes part in the
+    // matching pass, but it is marked `skipTransaction` below and never
+    // lands. Nothing about its transfer or split can change the budget,
+    // so validation that only guards against bad data LANDING would abort
+    // the whole apply for a row that was thrown away. Skip it, and do not
+    // attach a transfer payee or split legs to the skipped row. A row the
+    // gate merely HOLDS is not dropped: its data must still be checked,
+    // because an override can release it.
+    const isDropped = row.decision === 'drop';
+
+    // For a row that will land, a transfer the budget cannot honour is
+    // rejected rather than sent. (A dropped row is exempt: see above.)
     //
     // Without this check the row would fall through to the ordinary
     // payee path below and land as an ordinary transaction with the
     // account's name as its payee — not a transfer, with nothing saying
     // so.
-    const transferProblem = validateTransferRow(row, liveTransferAccountIds);
-    if (transferProblem) {
-      throw transferProblem;
+    if (!isDropped) {
+      const transferProblem = validateTransferRow(row, liveTransferAccountIds);
+      if (transferProblem) {
+        throw transferProblem;
+      }
     }
 
     // The payee the user ended up with. A transfer target wins over the
     // ordinary payee: a transfer row is not a payee row.
-    const transferAccountId = effectiveTransferAccountId(row);
+    //
+    // A dropped row carries none: it never lands, so there is no transfer
+    // to attach it to.
+    const transferAccountId = isDropped
+      ? undefined
+      : effectiveTransferAccountId(row);
     const transferPayeeId = transferAccountId
       ? findTransferPayeeId(transferAccountId, opts.payees)
       : undefined;
@@ -386,7 +404,7 @@ function buildPayload(
 
     // A split carries its categories on the legs. The parent keeps the
     // payee, date, imported_id and notes; the categories live on the legs.
-    if (isSplitRow(row.edits) && row.edits.splits) {
+    if (!isDropped && isSplitRow(row.edits) && row.edits.splits) {
       // The split is checked against the row it belongs to before it is
       // sent: the legs have to add up to the amount the row is sent
       // with, and the row cannot be a transfer as well.

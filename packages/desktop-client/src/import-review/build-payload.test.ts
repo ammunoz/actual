@@ -899,6 +899,126 @@ describe('buildApplyPayload — the trust-level gate', () => {
   });
 });
 
+describe('buildApplyPayload — a dropped row', () => {
+  // A dropped row is still sent so it takes part in the matching pass, but it
+  // is marked `skipTransaction` and never lands. Transfer and split checks
+  // only guard against bad data LANDING, so they must not abort the whole
+  // apply for a row the user threw away. A row the gate merely HOLDS is not
+  // dropped: its data still has to be checked.
+
+  function droppedState(edits: Record<string, unknown>) {
+    const state = buildState([mkRow()]);
+    return {
+      ...state,
+      rows: state.rows.map(row => ({
+        ...row,
+        decision: 'drop' as const,
+        edits: { ...row.edits, ...edits },
+      })),
+    };
+  }
+
+  const opts = {
+    accountId: 'a-1',
+    payees: PAYEES,
+    categories: CATEGORIES,
+  };
+
+  it('does not throw on an unbalanced split, and marks the row skipped', () => {
+    // The legs total -500 while the row is -2500. The row never lands, so
+    // there is nothing unbalanced to store.
+    const state = droppedState({
+      splits: [
+        { amountCents: -250, categoryId: 'c-groceries' },
+        { amountCents: -250, categoryId: 'c-groceries' },
+      ],
+    });
+    const payload = buildApplyPayload(state, opts);
+    expect(payload).toHaveLength(1);
+    expect(payload[0].skipTransaction).toBe(true);
+    // No split legs go out with a skipped row either.
+    expect(payload[0].subtransactions).toBeUndefined();
+  });
+
+  it('does not throw on a transfer to an account with no transfer payee', () => {
+    const state = droppedState({ transferAccountId: 'a-nope' });
+    const payload = buildApplyPayload(state, opts);
+    expect(payload).toHaveLength(1);
+    expect(payload[0].skipTransaction).toBe(true);
+    // The skipped row carries no transfer payee.
+    expect(payload[0].payee).not.toBe('p-transfer');
+  });
+
+  it('still throws on the same unbalanced split when the row is not dropped', () => {
+    const state = buildState([mkRow()]);
+    const split = {
+      ...state,
+      rows: state.rows.map(row => ({
+        ...row,
+        edits: {
+          ...row.edits,
+          splits: [
+            { amountCents: -250, categoryId: 'c-groceries' },
+            { amountCents: -250, categoryId: 'c-groceries' },
+          ],
+        },
+      })),
+    };
+    expect(() => buildApplyPayload(split, opts)).toThrow(/SPLIT-004/);
+  });
+
+  it('does not update a dropped matched row', () => {
+    // buildUpdatePayload already refuses a row the gate will not import;
+    // a dropped row is one of those. Guard it here so a future change to
+    // the apply path cannot write a dropped edit through the back door.
+    const state = droppedState({ memo: 'a note' });
+    const { updates } = buildUpdatePayload(state, {
+      accountId: 'a-1',
+      matchedTransactionIds: new Map([['row-0', 'trx-1']]),
+      payees: PAYEES,
+      categories: CATEGORIES,
+      editedRowKeys: new Set(['row-0']),
+    });
+    expect(updates).toEqual([]);
+  });
+});
+
+describe('buildApplyPayload — a held row still validates', () => {
+  it('throws on an unbalanced split the gate holds back', () => {
+    // Held is not dropped: the gate can release it (e.g. by lowering the
+    // trust level), so its data must be checked before it can land.
+    const state = buildPreviewState(
+      buildState([mkRow()]).rows.map(row => ({
+        ...row,
+        flags: [
+          { kind: 'unknown-payee' as const, code: 'PAYEE-UNK-001' as const },
+        ],
+      })),
+      'cautious',
+    );
+    const held = {
+      ...state,
+      rows: state.rows.map(row => ({
+        ...row,
+        edits: {
+          ...row.edits,
+          splits: [
+            { amountCents: -250, categoryId: 'c-groceries' },
+            { amountCents: -250, categoryId: 'c-groceries' },
+          ],
+        },
+      })),
+    };
+    expect(() =>
+      buildApplyPayload(held, {
+        accountId: 'a-1',
+        payees: PAYEES,
+        categories: CATEGORIES,
+      }),
+    ).toThrow(/SPLIT-004/);
+  });
+});
+
 describe('buildApplyPayload — a cleared category', () => {
   it('sends the category the user picked', () => {
     const built = buildPreviewState(buildState([mkRow()]).rows, 'cautious');
