@@ -2424,9 +2424,13 @@ export function ImportPage({
             focusGrid();
           }}
           willImport={summary.willImport}
-          // The Import button is off while a pane owns the keyboard:
-          // the confirmation's outcomes are Keep and Discard, and a
-          // split the user has not saved would be applied without.
+          // The Import button is off while ANY pane owns the keyboard:
+          // a split or transfer the user has not saved would be applied
+          // without, and a field editor holds a typed value that is not
+          // committed yet. Ctrl+S is off under a pane for the same
+          // reason, so the mouse path must agree. (The leave dialog,
+          // whose outcomes are Keep and Discard, is covered by its own
+          // clause below.)
           isImportDisabled={
             isLoading ||
             rows.length === 0 ||
@@ -2435,9 +2439,7 @@ export function ImportPage({
             // not be in the import.
             creatingRule ||
             leaveModalOpen ||
-            pane?.kind === 'rules' ||
-            pane?.kind === 'split' ||
-            pane?.kind === 'transfer'
+            pane !== null
           }
           onApply={() => {
             void review.apply().then(afterApply);
