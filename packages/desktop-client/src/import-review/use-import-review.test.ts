@@ -784,6 +784,7 @@ describe('useImportReview', () => {
           {
             account: { $oneof: ['a-1'] },
             imported_id: { $oneof: ['FITID-1', 'FITID-2'] },
+            is_child: false,
           },
         ],
       }),
