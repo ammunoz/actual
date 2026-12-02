@@ -12,6 +12,7 @@ export type { ImportPageProps } from './ImportPage';
 export {
   buildImportModal,
   isKeyboardReviewFile,
+  useImportEntry,
   useOpenImportModalFor,
 } from './open-import-modal';
 export type { ImportModalDescriptor } from './open-import-modal';
