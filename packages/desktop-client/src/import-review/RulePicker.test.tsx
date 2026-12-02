@@ -65,6 +65,24 @@ describe('the rule picker', () => {
     expect(document.activeElement).toBe(buttons[1]);
   });
 
+  it('ignores navigation keys during IME composition', () => {
+    const { buttons, picker } = renderPicker();
+
+    fireEvent.keyDown(picker, { key: 'j', isComposing: true });
+    expect(document.activeElement).toBe(buttons[0]);
+
+    fireEvent.keyDown(picker, { key: 'j', keyCode: 229 });
+    expect(document.activeElement).toBe(buttons[0]);
+  });
+
+  it('still moves on a repeated navigation key', () => {
+    const { buttons, picker } = renderPicker();
+
+    fireEvent.keyDown(picker, { key: 'j', repeat: true });
+
+    expect(document.activeElement).toBe(buttons[1]);
+  });
+
   it('lands k on the last item when nothing is focused', () => {
     const { buttons, picker } = renderPicker();
     // The pane focuses its first item on open. A click elsewhere in the

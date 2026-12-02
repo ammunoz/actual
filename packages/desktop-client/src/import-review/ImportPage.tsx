@@ -85,6 +85,7 @@ import {
   GLOBAL_ACTIONS,
   KEYMAP,
   REVIEW_SCOPE,
+  shouldIgnoreKeyEvent,
   TRUST_LEVELS,
 } from './keymap';
 import type { ReviewAction } from './keymap';
@@ -2056,6 +2057,16 @@ export function ImportPage({
       const action = actionForHotkey(handler.hotkey);
       if (!action) return;
 
+      // A held navigation key is useful; a held deciding key is not.
+      // Composition must never reach the handler at all.
+      if (
+        shouldIgnoreKeyEvent(event, {
+          allowRepeat: action === 'move-next' || action === 'move-prev',
+        })
+      ) {
+        return;
+      }
+
       let inControl = false;
       if (event.target instanceof HTMLElement) {
         const target = event.target;
@@ -2132,7 +2143,10 @@ export function ImportPage({
   // the key is pressed in an input.
   useHotkeys(
     'escape',
-    () => {
+    event => {
+      // Escape confirms/cancels an IME composition too. It must not close
+      // the pane while the user was still typing into a field.
+      if (shouldIgnoreKeyEvent(event)) return;
       openPane(null);
     },
     { enabled: pane !== null, enableOnFormTags: true },
@@ -2142,7 +2156,10 @@ export function ImportPage({
   // the pane is open, so this is the only one that can fire.
   useHotkeys(
     'shift+slash',
-    () => {
+    event => {
+      // A held `?` must not flip the help open and shut repeatedly, and
+      // the keystroke that confirms a composition is not a command.
+      if (shouldIgnoreKeyEvent(event)) return;
       setNotice(null);
       setPane(current => (current?.kind === 'help' ? null : current));
     },

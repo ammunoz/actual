@@ -28,6 +28,7 @@ import { FinancialText } from '#components/FinancialText';
 
 import { parseAmountText } from './editor-mode';
 import { EditorPicker } from './EditorPicker';
+import { shouldIgnoreKeyEvent } from './keymap';
 import { splitErrorMessage } from './split-error-labels';
 import {
   addBalancedLeg,
@@ -292,7 +293,10 @@ export function SplitPane({
   // disables the `app` scope. So this key is free.
   useHotkeys(
     'ctrl+enter',
-    () => {
+    event => {
+      // Ctrl+Enter can also confirm an IME composition. Do not save a
+      // half-composed split.
+      if (shouldIgnoreKeyEvent(event)) return;
       commit();
     },
     { enableOnFormTags: true },

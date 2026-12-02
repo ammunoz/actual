@@ -6,6 +6,8 @@ import { Text } from '@actual-app/components/text';
 import { theme } from '@actual-app/components/theme';
 import { View } from '@actual-app/components/view';
 
+import { shouldIgnoreKeyEvent } from './keymap';
+
 export type TextFieldProps = {
   /** The label of the field. */
   label: string;
@@ -96,6 +98,9 @@ export function TextField({
 
   const onKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
     if (event.key !== 'Enter') return;
+    // Enter confirms an IME composition; committing here would save a
+    // half-composed value.
+    if (shouldIgnoreKeyEvent(event.nativeEvent)) return;
     event.preventDefault();
     commit(text);
   };

@@ -7,6 +7,7 @@ import { Text } from '@actual-app/components/text';
 import { theme } from '@actual-app/components/theme';
 import { View } from '@actual-app/components/view';
 
+import { shouldIgnoreKeyEvent } from './keymap';
 import type { RuledField } from './rule-effects';
 import type { ReviewRule } from './rules';
 
@@ -91,6 +92,15 @@ export function RulePicker({ items, onPick }: RulePickerProps) {
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     const isForward = event.key === 'j' || event.key === 'ArrowDown';
     const isBackward = event.key === 'k' || event.key === 'ArrowUp';
+    // Only these navigation keys repeat; anything added later (Enter,
+    // Space, …) must not. Composition belongs to the IME.
+    if (
+      shouldIgnoreKeyEvent(event.nativeEvent, {
+        allowRepeat: isForward || isBackward,
+      })
+    ) {
+      return;
+    }
     if (!isForward && !isBackward) return;
     if (items.length === 0) return;
 
