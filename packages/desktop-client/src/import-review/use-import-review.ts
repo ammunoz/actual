@@ -1617,6 +1617,7 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
       const added: TransactionEntity[] = [];
       const updated: SplitTransactionUpdate[] = [];
       const deleted: { id: string }[] = [];
+      const liveCategoryIds = new Set(categories.map(c => c.id));
 
       for (const row of rows) {
         const parentId = matchedTransactionIds.get(rowKey(row));
@@ -1652,6 +1653,7 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
           parent,
           children: legsOf(parent),
           legs,
+          liveCategoryIds,
         });
         added.push(...reconciliation.added);
         updated.push(...reconciliation.updated);
@@ -1673,7 +1675,7 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
       });
       return true;
     },
-    [matchedTransactionIds],
+    [categories, matchedTransactionIds],
   );
 
   /**

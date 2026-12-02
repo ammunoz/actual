@@ -1058,6 +1058,49 @@ describe('buildUpdatePayload', () => {
     expect(updates[0].update.category).toBe('c-groceries');
   });
 
+  it('never writes a category to the parent of a split', () => {
+    // The reconciliation clears the parent's category before this update
+    // loop runs. Writing it here would re-categorize the parent and count
+    // the money twice. The split's category belongs on its legs, so no
+    // `category` may reach `transaction-update` at all.
+    const state = buildEditedState({
+      // A real change so an update is emitted at all; the category must
+      // still not ride along on the split's parent.
+      memo: 'a note',
+      categoryId: 'c-groceries',
+      splits: [
+        { amountCents: -1500, categoryId: 'c-groceries' },
+        { amountCents: -1000, categoryId: 'c-dining' },
+      ],
+    });
+    const { updates } = buildUpdatePayload(state, {
+      accountId: 'a-1',
+      matchedTransactionIds: MATCHED,
+      payees: PAYEES,
+      categories: CATEGORIES,
+      editedRowKeys: new Set(['row-0']),
+    });
+    expect(updates).toHaveLength(1);
+    expect(updates[0].update.category).toBeUndefined();
+  });
+
+  it('emits no update when a split row only edits the category', () => {
+    // A category-only edit on a split produces no other field to send —
+    // the category cannot go on the parent — so there is nothing to update.
+    const state = buildEditedState({
+      categoryId: 'c-groceries',
+      splits: [{ amountCents: -2500, categoryId: 'c-groceries' }],
+    });
+    const { updates } = buildUpdatePayload(state, {
+      accountId: 'a-1',
+      matchedTransactionIds: MATCHED,
+      payees: PAYEES,
+      categories: CATEGORIES,
+      editedRowKeys: new Set(['row-0']),
+    });
+    expect(updates).toEqual([]);
+  });
+
   it('drops a stale category from the update', () => {
     const state = buildEditedState({ categoryId: 'c-deleted' });
     const { updates } = buildUpdatePayload(state, {

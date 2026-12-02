@@ -53,6 +53,7 @@ import {
 import type { ImportPreviewState } from '@actual-app/core/server/transactions/import/review/index';
 
 import type { RuleEffects } from './rule-effects';
+import { liveLegCategory } from './split-reconcile';
 import type { ImportReviewTransaction, ImportReviewUpdate } from './types';
 
 /** A budget payee, as the payload builder needs it. */
@@ -425,13 +426,9 @@ function buildPayload(
         // `makeChild` decides inherit-vs-override with `"category" in
         // data`, so OMITTING the key makes the leg inherit the parent's
         // category. `null` says "no category" outright.
-        const live =
-          leg.categoryId !== undefined && liveCategoryIds.has(leg.categoryId)
-            ? leg.categoryId
-            : null;
         const sub: { amount: number; category: string | null } = {
           amount: leg.amountCents,
-          category: live,
+          category: liveLegCategory(leg.categoryId, liveCategoryIds),
         };
         return sub;
       });
@@ -568,12 +565,20 @@ export function buildUpdatePayload(
         ? editedCategory
         : undefined;
 
+    // A split's category lives on its legs, not on the parent. The
+    // reconciliation runs BEFORE this update loop and clears the parent's
+    // category; writing it here would re-categorize the parent and count
+    // the money twice. So a split row never sends a category through the
+    // update path, and a category-only edit on a split is not a change at
+    // all (there is nothing else to send).
+    const isSplit = isSplitRow(row.edits);
+
     const hasChange =
       amountChanged ||
       dateChanged ||
       payeeChanged ||
       transferChanged ||
-      liveCategoryId !== undefined ||
+      (liveCategoryId !== undefined && !isSplit) ||
       memoChanged;
     if (!hasChange) continue;
 
@@ -627,7 +632,7 @@ export function buildUpdatePayload(
       update.payee = null;
     }
 
-    if (liveCategoryId !== undefined) {
+    if (liveCategoryId !== undefined && !isSplit) {
       update.category = liveCategoryId;
     }
 
