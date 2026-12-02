@@ -28,14 +28,56 @@ describe('findImportedTransactions', () => {
     expect(mockedAqlQuery).toHaveBeenCalledTimes(1);
     const query = mockedAqlQuery.mock.calls[0][0];
     expect(query.state.table).toBe('transactions');
+    // Split parents are the rows that carry the FITID of an already
+    // imported transaction. The default `inline` shape hides them, so the
+    // query has to ask for `all` splits explicitly.
+    expect(query.state.tableOptions).toEqual({ splits: 'all' });
     // The account and the FITIDs are ONE filter: the transaction has to
     // be in the account AND carry one of these FITIDs.
     expect(query.state.filterExpressions).toEqual([
       {
         account: { $oneof: ['acct-1'] },
         imported_id: { $oneof: ['FITID-1'] },
+        // A child is never what the import updates; only the parent (or
+        // an ordinary transaction) may be matched.
+        is_child: false,
       },
     ]);
+  });
+
+  it('matches an already-imported split parent by its FITID', async () => {
+    // A split parent is a transaction of its own: it carries the FITID and
+    // has a normal transaction id. With `splits: 'all'` the query returns
+    // it, and the id we keep must be the PARENT's id.
+    mockedAqlQuery.mockResolvedValue({
+      data: [
+        {
+          id: 'parent-txn',
+          imported_id: 'FITID-SPLIT',
+          account: 'acct-1',
+        },
+      ],
+      dependencies: [],
+    });
+
+    const found = await findImportedTransactions({
+      accountId: 'acct-1',
+      importedIds: ['FITID-SPLIT'],
+    });
+
+    expect(found.get('acct-1')?.get('FITID-SPLIT')).toBe('parent-txn');
+
+    const matched = matchRowsToTransactions(
+      [
+        {
+          previewKey: 'row-0',
+          importedId: 'FITID-SPLIT',
+          accountId: 'acct-1',
+        },
+      ],
+      found,
+    );
+    expect(matched.get('row-0')).toBe('parent-txn');
   });
 
   it('asks for nothing when the file supplied no FITIDs', async () => {
@@ -75,6 +117,7 @@ describe('findImportedTransactions', () => {
       {
         account: { $oneof: ['acct-1'] },
         imported_id: { $oneof: ['FITID-1', 'FITID-2'] },
+        is_child: false,
       },
     ]);
   });
