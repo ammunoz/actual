@@ -19,6 +19,11 @@ export type LeaveImportModalProps = {
   decided: number;
   /** How many rows the user edited. */
   edited: number;
+  /**
+   * Why saving failed, if it did. Shown inside the dialog: the page's own
+   * notice sits behind the modal and would be invisible to the user.
+   */
+  error?: string;
   /** Stay on the review. */
   onKeep: () => void;
   /** Persist the review to the session, then leave. */
@@ -41,6 +46,7 @@ export function LeaveImportModal({
   onKeep,
   onSaveAndLeave,
   onDiscardAndLeave,
+  error,
 }: LeaveImportModalProps) {
   const { t } = useTranslation();
   const keepRef = useRef<HTMLButtonElement>(null);
@@ -104,6 +110,11 @@ export function LeaveImportModal({
                 review first.
               </Trans>
             </Paragraph>
+            {error ? (
+              <Text role="alert" style={{ color: theme.errorText }}>
+                {error}
+              </Text>
+            ) : null}
             <View
               style={{
                 flexDirection: 'row',
