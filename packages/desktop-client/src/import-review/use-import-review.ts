@@ -570,6 +570,17 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
    */
   const stateRef = useRef<ImportPreviewState | null>(null);
 
+  /**
+   * Whether this review was picked up from a saved session.
+   *
+   * A resumed review holds the rows the user already approved, resolved
+   * against the budget as it was then. Re-resolving them against the
+   * budget as it is now — after a rule write, for example — would silently
+   * change the payees and flags the user agreed to. A fresh review starts
+   * from the file and is resolved normally.
+   */
+  const resumedRef = useRef(false);
+
   /** Set the review state, and make it visible to same-tick readers. */
   const commitState = useCallback((next: ImportPreviewState | null) => {
     stateRef.current = next;
@@ -1217,6 +1228,10 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
      */
     async function loadSession(saved: ImportReviewSession) {
       try {
+        // The rows in a session were already resolved and approved. Mark
+        // the review so later operations (a rule write in particular) do
+        // not re-resolve them against the current budget.
+        resumedRef.current = true;
         const [payeeEntities, accountEntities, categoryEntities, ruleEntities] =
           await Promise.all([
             send('payees-get'),
@@ -1407,6 +1422,9 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
       // after a previous review must not leave the old warning behind.
       setOfxIdentities([]);
       ofxIdentitiesRef.current = [];
+      // A fresh parse replaces a resumed review: its rows are resolved
+      // from the file, so they may be resolved again later.
+      resumedRef.current = false;
 
       // A review that is being PICKED UP rather than started.
       //
@@ -1989,7 +2007,8 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
   // review opened was never used — the rows were resolved without it and
   // nothing resolved them again. The rows are resolved again now,
   // carrying the user's decisions and edits across, so nothing they did
-  // is lost.
+  // is lost. A resumed review is the exception: its rows were already
+  // approved and are not resolved again.
   useEffect(() => {
     // The review is not open, or it is on its way out: the apply writes
     // the map itself, and resolving again then would be work for a
@@ -2003,7 +2022,11 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
     // The rows were resolved with this map already.
     if (resolvedMapRawRef.current === vendorMapRaw) return;
 
+    // Record the map as seen regardless: a resumed review keeps the rows
+    // the user approved, resolved against the budget as it was then.
+    // Resolving them again now would change what the user agreed to.
     resolvedMapRawRef.current = vendorMapRaw;
+    if (resumedRef.current) return;
 
     const next = rebuildPreviewState({
       base: baseRows.current,
@@ -2040,7 +2063,10 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
    *     not change, so it would serve an answer about a payee that is
    *     gone.
    *   - the rows are resolved again, carrying the user's decisions and
-   *     edits across.
+   *     edits across. A resumed review is the exception: its rows were
+   *     already resolved and approved before the review was put aside,
+   *     so only the rule effects are refreshed — re-resolving them would
+   *     change what the user agreed to.
    */
   const createRule = useCallback(
     (rule: ReviewRule): Promise<CreateRuleOutcome> => {
@@ -2119,28 +2145,39 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
           transferAcct: p.transfer_acct,
         }));
 
-        // The payee list may have changed — a rule can create a payee —
-        // so the memo's entries are for a list that is gone. The
-        // fingerprint in the key makes a stale HIT impossible, but the
-        // entries would still be held, so they are dropped.
-        fuzzyCache.clear();
-        setPayees(payeeList);
+        if (resumedRef.current) {
+          // A resumed review holds rows the user already approved,
+          // resolved against the budget AS IT WAS THEN. Re-resolving them
+          // now would re-run the fuzzy payee matching and the file flags,
+          // silently changing what the user agreed to. The payee list
+          // still comes up to date for display; only the rule effects
+          // have to be asked about again.
+          setPayees(payeeList);
+          void refreshEffectsFor(stateRef.current?.rows ?? []);
+        } else {
+          // The payee list may have changed — a rule can create a payee —
+          // so the memo's entries are for a list that is gone. The
+          // fingerprint in the key makes a stale HIT impossible, but the
+          // entries would still be held, so they are dropped.
+          fuzzyCache.clear();
+          setPayees(payeeList);
 
-        const next = rebuildPreviewState({
-          base: baseRows.current,
-          // The work as it stands NOW, not as it stood when the write
-          // started.
-          previous: stateRef.current ?? undefined,
-          trustLevel: trustLevelRef.current,
-          resolveOpts: resolveOptsFor(payeeList, accounts),
-        });
-        commitState(next);
+          const next = rebuildPreviewState({
+            base: baseRows.current,
+            // The work as it stands NOW, not as it stood when the write
+            // started.
+            previous: stateRef.current ?? undefined,
+            trustLevel: trustLevelRef.current,
+            resolveOpts: resolveOptsFor(payeeList, accounts),
+          });
+          commitState(next);
 
-        // The rules changed, so what they do to each row has to be asked
-        // for again. This is the whole point of writing a rule: the row
-        // the user was looking at is now under the rule's control, and
-        // the review has to say so.
-        void refreshEffectsFor(next.rows);
+          // The rules changed, so what they do to each row has to be asked
+          // for again. This is the whole point of writing a rule: the row
+          // the user was looking at is now under the rule's control, and
+          // the review has to say so.
+          void refreshEffectsFor(next.rows);
+        }
 
         return 'created';
       })();

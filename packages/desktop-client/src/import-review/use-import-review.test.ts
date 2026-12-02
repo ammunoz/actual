@@ -1046,6 +1046,201 @@ describe('useImportReview', () => {
     );
   });
 
+  it('does not re-resolve a picked-up review when the vendor map arrives late', async () => {
+    // A map that arrives after a saved review was picked up must not
+    // re-resolve the rows the user already approved.
+    let mapRaw: string | undefined;
+    prefMock.mockImplementation(() => [mapRaw, vi.fn()]);
+
+    const { wrapper } = testStore();
+    const view = renderHook(
+      () =>
+        useImportReview({
+          accountId: 'a-1',
+          filename: '/tmp/demo.ofx',
+          session: SAVED_SESSION,
+          onImported: vi.fn(),
+        }),
+      { wrapper },
+    );
+    await waitFor(() => expect(view.result.current.status).toBe('reviewing'));
+    const before = view.result.current.state?.rows;
+    expect(before?.[0].matchedPayeeId).toBe('p-2');
+
+    mapRaw = JSON.stringify({
+      v: 1,
+      updatedAt: '2026-09-07T13:00:00.000Z',
+      entries: { 'Demo Vendor': 'p-1' },
+    });
+    await act(async () => {
+      view.rerender();
+    });
+
+    // The map was noted, but the approved payee and flags did not move.
+    expect(view.result.current.state?.rows).toEqual(before);
+  });
+
+  it('re-resolves a fresh review after a rule is written', async () => {
+    // A fresh review starts from the file, so after a rule write its rows
+    // ARE resolved again against the budget as it now stands.
+    const { result } = await renderReview();
+    expect(result.current.state?.rows[0].matchedPayeeId).toBe('p-2');
+
+    sendMock.mockImplementation((async (name: string) => {
+      switch (name) {
+        case 'payees-get':
+          // The rule renamed the payee the row used to resolve to.
+          return [{ id: 'p-1', name: 'Demo Vendor', transfer_acct: null }];
+        case 'accounts-get':
+          return ACCOUNTS;
+        case 'rules-get':
+          return RULES;
+        case 'get-categories':
+          return CATEGORIES;
+        case 'rule-add':
+          return { id: 'rule-new' };
+        case 'query':
+          return { data: [], dependencies: [] };
+        case 'transactions-import':
+          return {
+            updatedPreview: [],
+            added: [],
+            updated: [],
+            errors: [],
+          };
+        default:
+          throw new Error(`unexpected send: ${name}`);
+      }
+    }) as never);
+
+    let outcome = 'failed';
+    await act(async () => {
+      outcome = await result.current.createRule({
+        stage: 'pre',
+        conditionsOp: 'and',
+        conditions: [
+          { op: 'is', field: 'imported_payee', value: 'Demo Other' },
+        ],
+        actions: [{ op: 'set', field: 'payee', value: 'p-1' }],
+      });
+    });
+
+    expect(outcome).toBe('created');
+    // The row moved to the payee that is in the budget NOW.
+    expect(result.current.state?.rows[0].matchedPayeeId).toBe('p-1');
+  });
+
+  it('does not re-resolve a picked-up review when a rule is written', async () => {
+    // A rule write re-reads the payees and refreshes the rule effects. In
+    // a resumed review that must not resolve the approved rows again:
+    // re-resolution would re-run the vendor map and the file flags, and
+    // silently change what the user agreed to.
+    const setPref = vi.fn();
+    prefMock.mockImplementation(() => [
+      JSON.stringify({
+        v: 1,
+        updatedAt: '2026-09-07T12:00:00.000Z',
+        // This map would resolve the row to p-1 if it were re-resolved.
+        entries: { 'Demo Vendor': 'p-1' },
+      }),
+      setPref,
+    ]);
+    sendMock.mockImplementation((async (name: string) => {
+      switch (name) {
+        case 'payees-get':
+          return PAYEES;
+        case 'accounts-get':
+          return ACCOUNTS;
+        case 'rules-get':
+          return RULES;
+        case 'get-categories':
+          return CATEGORIES;
+        case 'rule-add':
+          return { id: 'rule-new' };
+        case 'query':
+          return { data: [], dependencies: [] };
+        case 'transactions-import':
+          return {
+            updatedPreview: [],
+            added: [],
+            updated: [],
+            errors: [],
+            // The engine says the new rule controls row 1.
+            ruledTransactions: [
+              {
+                _previewKey: 'row-1',
+                _appliedRules: [{ id: 'rule-new', fields: ['category'] }],
+                category: 'c-1',
+                date: '2026-09-08',
+                amount: -1000,
+              },
+            ],
+          };
+        default:
+          throw new Error(`unexpected send: ${name}`);
+      }
+    }) as never);
+
+    const saved = {
+      ...SAVED_SESSION,
+      rows: SAVED_SESSION.rows.map((row, index) =>
+        index === 0
+          ? {
+              ...row,
+              // A flag that re-raising the file flags would drop.
+              flags: [
+                { kind: 'duplicate' as const, code: 'FITID-DUP-001' as const },
+              ],
+            }
+          : row,
+      ),
+    };
+    const { wrapper } = testStore();
+    const view = renderHook(
+      () =>
+        useImportReview({
+          accountId: 'a-1',
+          filename: '/tmp/demo.ofx',
+          session: saved,
+          onImported: vi.fn(),
+        }),
+      { wrapper },
+    );
+    await waitFor(() => expect(view.result.current.status).toBe('reviewing'));
+    const before = view.result.current.state?.rows;
+    expect(before?.[0].matchedPayeeId).toBe('p-2');
+
+    sendMock.mockClear();
+    let outcome = 'failed';
+    await act(async () => {
+      outcome = await view.result.current.createRule({
+        stage: 'pre',
+        conditionsOp: 'and',
+        conditions: [
+          { op: 'is', field: 'imported_payee', value: 'Demo Other' },
+        ],
+        actions: [{ op: 'set', field: 'payee', value: 'p-1' }],
+      });
+    });
+
+    expect(outcome).toBe('created');
+    // The approved payee and flags are exactly as they were on resume.
+    expect(view.result.current.state?.rows).toEqual(before);
+    // The rule still asked the engine what it does to every row.
+    const previews = sendMock.mock.calls.filter(
+      call => call[0] === 'transactions-import' && call[1]?.isPreview === true,
+    );
+    expect(previews).toHaveLength(1);
+    // And the refresh landed: row 1 carries the new rule's effect, while
+    // the approved row 0 was left completely alone.
+    await waitFor(() =>
+      expect(
+        view.result.current.ruleEffects.get('row-1')?.get('category')?.value,
+      ).toBe('c-1'),
+    );
+    expect(view.result.current.ruleEffects.has('row-0')).toBe(false);
+  });
+
   it('undoes a bulk accept in ONE step', async () => {
     // A bulk action is one change, so it is one undo — not one undo per
     // row.
