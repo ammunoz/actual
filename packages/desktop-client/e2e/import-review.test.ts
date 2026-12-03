@@ -1721,9 +1721,9 @@ NEWFILEUID:NONE
     // (The cursor is already on row 1, so check the row we just left.)
     await expect(rows.nth(0)).toHaveAttribute('data-decision', 'accept');
 
-    // And the edits are in the row: the notes the user typed. The list
-    // has no notes column, so the detail section is where they show —
-    // and the cursor has moved on, so the detail is showing the NEXT
+    // And the edits are in the row: the notes the user typed. The list's
+    // notes column truncates long notes, so the full text is checked in
+    // the detail section — and the cursor has moved on, so the detail is showing the NEXT
     // row until the user goes back.
     // The Notes field is always in the Evidence zone — the mockup shows a
     // dash when there are none — so "no notes" reads as a dash, not an
@@ -2127,8 +2127,8 @@ NEWFILEUID:NONE
     // The row now carries the category, and the DETAIL carries the group
     // it belongs to, so two categories with the same name are
     // distinguishable. The group is evidence, not a thing to scan: it
-    // belongs to the row the user is on, and the list has five columns
-    // and no room for a sixth.
+    // belongs to the row the user is on, and the list's columns have no
+    // room for it.
     await expect(rows.nth(0)).toHaveText(/Deliberately Very Long/);
     await expect(
       dialog.getByTestId('import-review-category-group'),
@@ -3655,9 +3655,9 @@ NEWFILEUID:NONE
     expect(afterOne.fraction).toBeGreaterThan(atStart.fraction);
   });
 
-  test('the list has five columns, and the payee is the wide one', async () => {
+  test('the list has six columns, and the payee is the wide one', async () => {
     accountPage = await navigation.createAccount({
-      name: 'Keyboard Review Five Columns',
+      name: 'Keyboard Review Six Columns',
       offBudget: false,
       balance: 0,
     });
@@ -3672,7 +3672,7 @@ NEWFILEUID:NONE
     ).toBeVisible();
 
     // The header's cells, in order. The list carries what you scan:
-    // when, who, what, how much, and where it stands. The category's
+    // when, who, what, the notes, how much, and where it stands. The category's
     // GROUP is evidence, and evidence is in the detail section.
     const headers = await dialog
       .getByTestId('import-review-header')
@@ -3682,7 +3682,14 @@ NEWFILEUID:NONE
         ),
       );
 
-    expect(headers).toEqual(['Date', 'Payee', 'Category', 'Amount', 'Status']);
+    expect(headers).toEqual([
+      'Date',
+      'Payee',
+      'Category',
+      'Notes',
+      'Amount',
+      'Status',
+    ]);
 
     // The payee is the only flexible column, and it has to be wide
     // enough that a payee name is never truncated. The comparison is
@@ -3696,7 +3703,7 @@ NEWFILEUID:NONE
         ),
       );
 
-    expect(widths.length).toBe(5);
+    expect(widths.length).toBe(6);
     const payeeWidth = widths[1];
     const categoryWidth = widths[2];
     const otherWidths = widths.filter((_, index) => index !== 1);

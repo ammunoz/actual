@@ -1144,6 +1144,39 @@ export function ImportPage({
     };
   };
 
+  /**
+   * What the row's notes cell says.
+   *
+   * A rule that sets the notes owns the cell: the engine's value is what
+   * lands, so that is what the cell shows, with the ruled styling. The
+   * review edits the MEMO while the transaction calls it `notes`, so a
+   * rule-cleared field is shown with the cleared treatment.
+   *
+   * Otherwise the cell shows the notes that will actually be imported —
+   * the user's edit to the memo when there is one, else the file's memo.
+   */
+  const notesCell = (
+    row: PreviewRow,
+  ): {
+    notes: string;
+    ruled: boolean;
+    cleared: boolean;
+  } => {
+    const effect = visibleEffectFor(review.ruleEffects, row, 'notes');
+    if (effect) {
+      return {
+        notes: typeof effect.value === 'string' ? effect.value : '',
+        ruled: true,
+        cleared: effect.value === null,
+      };
+    }
+    return {
+      notes: row.edits.memo ?? row.memo ?? '',
+      ruled: false,
+      cleared: false,
+    };
+  };
+
   // Why a row is flagged, in the user's terms. The code beside it is the
   // greppable one, for support.
   const flagReason = (kind: FlagKind): string => {
@@ -2908,6 +2941,20 @@ export function ImportPage({
                       </Text>
                     ),
                   }}
+                  notes={{
+                    testId: 'import-review-header-notes',
+                    role: 'columnheader',
+                    children: (
+                      <Text
+                        style={{
+                          color: theme.tableHeaderText,
+                          fontWeight: 500,
+                        }}
+                      >
+                        <Trans>Notes</Trans>
+                      </Text>
+                    ),
+                  }}
                   amount={{
                     testId: 'import-review-header-amount',
                     role: 'columnheader',
@@ -2953,6 +3000,7 @@ export function ImportPage({
                 const payee = payeeCell(row);
                 const amountCellValue = amountCell(row);
                 const dateCellValue = dateCell(row);
+                const notesCellValue = notesCell(row);
                 return (
                   <View
                     innerRef={element => {
@@ -3096,6 +3144,31 @@ export function ImportPage({
                             }}
                           >
                             {category.label}
+                          </TextOneLine>
+                        ),
+                      }}
+                      notes={{
+                        testId: 'import-review-row-notes',
+                        role: 'cell',
+                        ruled: notesCellValue.ruled,
+                        children: notesCellValue.ruled ? (
+                          <RuledCell
+                            label={notesCellValue.notes}
+                            cleared={notesCellValue.cleared}
+                            // A CLEARED field has no notes, so there is
+                            // no value to put in the tooltip.
+                            title={
+                              notesCellValue.cleared
+                                ? undefined
+                                : notesCellValue.notes
+                            }
+                          />
+                        ) : (
+                          /* A long memo must not grow the row: it
+                               truncates on one line, with the full value
+                               in the tooltip. */
+                          <TextOneLine title={notesCellValue.notes}>
+                            {notesCellValue.notes}
                           </TextOneLine>
                         ),
                       }}
