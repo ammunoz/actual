@@ -40,6 +40,7 @@
  */
 
 import { rowKey } from '@actual-app/core/server/transactions/import/review/index';
+import type { PreviewDecision } from '@actual-app/core/server/transactions/import/review/index';
 import { q } from '@actual-app/core/shared/query';
 
 import { aqlQuery } from '#queries/aqlQuery';
@@ -59,6 +60,8 @@ export type LookupRow = {
    * against the row's OWN account and never against another's.
    */
   accountId?: string | undefined;
+  /** The row's decision, when the caller knows it. */
+  decision?: PreviewDecision | undefined;
 };
 
 /**
@@ -151,8 +154,24 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  *
  * A FITID that appears on MORE THAN ONE row of the file is ambiguous: both
  * rows would point at the same transaction, and updating it once per row
- * would apply the second row's edits to the first row's transaction. Such a
- * row is left unmatched, so it goes through the import the ordinary way.
+ * would apply the second row's edits to the first row's transaction.
+ *
+ * Such rows are still left to the ordinary import UNLESS the user edited
+ * one of them. An edit sent down the import's ordinary update path is
+ * silently discarded (`existing.payee || trans.payee`), so the FIRST
+ * edited row in file order is matched and applied directly, through
+ * `transaction-update`. Every other row with that FITID keeps the ordinary
+ * path. Rows the user did not edit are never matched here: a clean
+ * re-import of the same file must not rewrite the budget.
+ *
+ * The caller passes the edited row keys, and optionally the keys that are
+ * ELIGIBLE to be written, because matching normally happens BEFORE the user
+ * has edited anything (at parse time), while the decision which duplicate
+ * row to apply belongs to the APPLY step. Passing them in keeps this
+ * function pure and lets the caller recompute the match with its live edits
+ * and decisions. A dropped row, or one the gate holds for a reason other
+ * than the duplicate flag, is not eligible and cannot block a later edited
+ * row from being chosen.
  *
  * The ambiguity is per ACCOUNT: two rows with the same FITID in two
  * different accounts are two different transactions, and neither is
@@ -161,6 +180,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 export function matchRowsToTransactions(
   rows: readonly LookupRow[],
   imported: ImportedTransactions,
+  opts?: {
+    editedRowKeys?: ReadonlySet<string>;
+    /** Rows the apply step may write. Absent means every edited row. */
+    eligibleRowKeys?: ReadonlySet<string>;
+  },
 ): ReadonlyMap<string, string> {
   const counts = new Map<string, number>();
   for (const row of rows) {
@@ -170,15 +194,80 @@ export function matchRowsToTransactions(
   }
 
   const matched = new Map<string, string>();
+  // One duplicated FITID may update only one row of the file: the first
+  // edited one. Every later edited row is left to the ordinary import and
+  // reported to the user afterwards.
+  const claimed = new Set<string>();
   for (const row of rows) {
     const importedId = row.importedId;
     if (!importedId) continue;
-    if (counts.get(ambiguityKey(row.accountId, importedId)) !== 1) continue;
+    const key = ambiguityKey(row.accountId, importedId);
     const transactionId = imported.get(row.accountId ?? '')?.get(importedId);
     if (!transactionId) continue;
+    if (counts.get(key) === 1) {
+      matched.set(rowKey(row), transactionId);
+      continue;
+    }
+    const rowKeyValue = rowKey(row);
+    if (!opts?.editedRowKeys?.has(rowKeyValue)) continue;
+    // A dropped or otherwise held row is not a candidate: it must not
+    // claim the match and leave a later eligible edit unapplied.
+    if (opts?.eligibleRowKeys && !opts.eligibleRowKeys.has(rowKeyValue)) {
+      continue;
+    }
+    if (claimed.has(key)) continue;
+    claimed.add(key);
     matched.set(rowKey(row), transactionId);
   }
   return matched;
+}
+
+/**
+ * Pure: how many edited rows share a transaction id with another row in
+ * the file and were not written to the budget.
+ *
+ * The apply step reports this after a successful import: those rows were
+ * deliberately left on the ordinary path, where Actual keeps the existing
+ * payee/category and discards the user's edits. Saying so is the difference
+ * between a silent loss and a warning the user can act on.
+ *
+ * A group is every row with the same FITID in the same account — including
+ * rows the user dropped, because a dropped row still makes the FITID
+ * ambiguous in the FILE. Every edited, non-dropped member of such a group
+ * counts unless the apply step wrote it: the first occurrence can itself be
+ * an edited-but-held row whose edits are just as lost as a later one's.
+ */
+export function countUnappliedEditedDuplicates(opts: {
+  rows: readonly LookupRow[];
+  editedRowKeys: ReadonlySet<string>;
+  appliedRowKeys: ReadonlySet<string>;
+}): number {
+  const counts = new Map<string, number>();
+  for (const row of opts.rows) {
+    if (!row.importedId) continue;
+    const key = ambiguityKey(row.accountId, row.importedId);
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+
+  let count = 0;
+  for (const row of opts.rows) {
+    const importedId = row.importedId;
+    if (!importedId) continue;
+    // A row the user threw away has no edit to lose, so it must not be
+    // counted as a warning about lost work.
+    if (row.decision === 'drop') continue;
+    if ((counts.get(ambiguityKey(row.accountId, importedId)) ?? 0) <= 1) {
+      continue;
+    }
+    const rowKeyValue = rowKey(row);
+    if (
+      opts.editedRowKeys.has(rowKeyValue) &&
+      !opts.appliedRowKeys.has(rowKeyValue)
+    ) {
+      count++;
+    }
+  }
+  return count;
 }
 
 /**

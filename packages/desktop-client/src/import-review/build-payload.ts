@@ -45,12 +45,18 @@ import {
   evaluateRow,
   isSplitRow,
   normalizePayeeName,
+  outcomeFor,
   rowKey,
   SplitValidationError,
   validateSplit,
   validateTransferRow,
 } from '@actual-app/core/server/transactions/import/review/index';
-import type { ImportPreviewState } from '@actual-app/core/server/transactions/import/review/index';
+import type {
+  ImportPreviewState,
+  PreviewRow,
+  RowEvaluation,
+  TrustLevel,
+} from '@actual-app/core/server/transactions/import/review/index';
 
 import type { RuleEffects } from './rule-effects';
 import { liveLegCategory } from './split-reconcile';
@@ -464,6 +470,39 @@ function buildPayload(
   return out;
 }
 
+/**
+ * Pure: whether a chosen duplicate-FITID row may bypass the gate for an
+ * in-place update.
+ *
+ * The `duplicate` flag describes the FILE: two file rows carry the FITID of
+ * one budget transaction. It must not stop the one explicit edit that the
+ * apply step chose to write, or that edit would silently go down the
+ * import's ordinary update path and be discarded. The bypass applies at
+ * EVERY trust level — including `paranoid`, where `duplicate` is a `block`
+ * — because it never IMPORTS a new row: it only updates the transaction the
+ * FITID already found, using the user's own edit.
+ *
+ * Everything else still holds: a dropped row is never written, a row the
+ * engine cannot send is refused, and any OTHER flag whose outcome is `skip`
+ * or `block` keeps its veto. Split reconciliation uses this same predicate
+ * so it cannot write a row the update path refused.
+ */
+export function duplicateBypassAllowed(
+  row: PreviewRow,
+  evaluation: RowEvaluation,
+  trustLevel: TrustLevel,
+): boolean {
+  return (
+    row.decision !== 'drop' &&
+    evaluation.willSend &&
+    evaluation.flags.every(flag => {
+      if (flag.kind === 'duplicate') return true;
+      const outcome = outcomeFor(flag.kind, trustLevel);
+      return outcome !== 'skip' && outcome !== 'block';
+    })
+  );
+}
+
 export type BuildUpdateOpts = {
   /** The budget account the rows belong to. */
   accountId: string;
@@ -475,6 +514,19 @@ export type BuildUpdateOpts = {
   categories: readonly { id: string }[];
   /** The rows the user edited, keyed by the row's key. */
   editedRowKeys: ReadonlySet<string>;
+  /**
+   * Edited rows whose FITID repeats one earlier in the file and which were
+   * chosen to update the existing transaction.
+   *
+   * A repeated FITID is flagged `duplicate`, which the gate SKIPs at the
+   * default (cautious) trust level. Left alone, that gate would refuse the
+   * very update that makes the user's edit survive: the row would go to the
+   * import's ordinary path instead, where the existing payee and category
+   * win and the edit is discarded. These rows are allowed through the gate
+   * ONLY for the direct update. Nothing else about the row is relaxed: a
+   * drop, a hard block or another skipping flag still refuses it.
+   */
+  allowDuplicateEditRowKeys?: ReadonlySet<string>;
 };
 
 export type BuildUpdateResult = {
@@ -548,8 +600,17 @@ export function buildUpdatePayload(
 
     // The gate holds the row back, so the row does not land. Updating it
     // would put it in the budget anyway.
+    //
+    // The one exception is a duplicated FITID that the apply step chose
+    // for this edit. Its `duplicate` flag is a property of the FILE, not a
+    // refusal of THIS write: the row updates the transaction it already
+    // belongs to, instead of going through the import's update path where
+    // the user's edit would be lost. Every other flag still holds.
     const evaluation = evaluateRow(row, state.trustLevel, { livePayeeNames });
-    if (!evaluation.willImport) continue;
+    const duplicateAllowed =
+      opts.allowDuplicateEditRowKeys?.has(key) === true &&
+      duplicateBypassAllowed(row, evaluation, state.trustLevel);
+    if (!evaluation.willImport && !duplicateAllowed) continue;
 
     // What the user actually changed, compared against the original row.
     // Each edit is read into a local so the type narrows, rather than

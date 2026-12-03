@@ -1,5 +1,6 @@
 import {
   buildPreviewState,
+  evaluateRow,
   resolvePayees,
   rowKey,
   updateEdits,
@@ -9,6 +10,7 @@ import {
   buildApplyPayload,
   buildPreviewPayload,
   buildUpdatePayload,
+  duplicateBypassAllowed,
 } from './build-payload';
 
 const PAYEES = [
@@ -1093,6 +1095,44 @@ describe('buildPreviewPayload', () => {
   });
 });
 
+describe('duplicateBypassAllowed', () => {
+  it('allows the duplicate flag alone at every trust level', () => {
+    // The bypass only updates a transaction the FITID already found; it
+    // never imports a new row, so even paranoid's `block` is safe.
+    const state = buildState([
+      mkRow({ flags: [{ kind: 'duplicate', code: 'FITID-DUP-001' }] }),
+    ]);
+    const row = state.rows[0];
+    for (const level of ['paranoid', 'cautious', 'trusted'] as const) {
+      const evaluation = evaluateRow(row, level, {});
+      expect(duplicateBypassAllowed(row, evaluation, level)).toBe(true);
+    }
+  });
+
+  it('does not allow another blocking or skipping flag', () => {
+    const state = buildState([
+      mkRow({
+        flags: [
+          { kind: 'duplicate', code: 'FITID-DUP-001' },
+          { kind: 'unknown-payee', code: 'PAYEE-UNK-001' },
+        ],
+      }),
+    ]);
+    const row = state.rows[0];
+    const evaluation = evaluateRow(row, 'cautious', {});
+    expect(duplicateBypassAllowed(row, evaluation, 'cautious')).toBe(false);
+  });
+
+  it('does not allow a dropped row', () => {
+    const state = buildState([
+      mkRow({ flags: [{ kind: 'duplicate', code: 'FITID-DUP-001' }] }),
+    ]);
+    const row = { ...state.rows[0], decision: 'drop' as const };
+    const evaluation = evaluateRow(row, 'cautious', {});
+    expect(duplicateBypassAllowed(row, evaluation, 'cautious')).toBe(false);
+  });
+});
+
 describe('buildUpdatePayload', () => {
   // Keyed by the row's key, which is the transient preview key.
   const MATCHED = new Map([['row-0', 'trx-1']]);
@@ -1327,6 +1367,92 @@ describe('buildUpdatePayload', () => {
     });
     expect(updates[0].update.payee).toBe('p-two');
     expect(updates[0].payeeNameToCreate).toBeUndefined();
+  });
+
+  it('lets the chosen duplicate row through the gate', () => {
+    // A repeated FITID is a `duplicate` flag, which SKIPs at cautious —
+    // the default trust level. The FIRST edited duplicate is intentionally
+    // allowed to update the existing transaction: the ordinary import path
+    // would keep the existing payee/category and throw the edit away.
+    const state = buildState([
+      mkRow({
+        flags: [{ kind: 'duplicate', code: 'FITID-DUP-001' }],
+      }),
+    ]);
+    const edited = {
+      ...state,
+      rows: state.rows.map(row => ({
+        ...row,
+        edits: { ...row.edits, memo: 'a note' },
+      })),
+    };
+    const opts = {
+      accountId: 'a-1',
+      matchedTransactionIds: MATCHED,
+      payees: PAYEES,
+      categories: CATEGORIES,
+      editedRowKeys: new Set(['row-0']),
+    };
+
+    // Without the opt-in, the gate still holds it back.
+    expect(buildUpdatePayload(edited, opts).updates).toEqual([]);
+
+    const { updates } = buildUpdatePayload(edited, {
+      ...opts,
+      allowDuplicateEditRowKeys: new Set(['row-0']),
+    });
+    expect(updates).toHaveLength(1);
+    expect(updates[0].update.id).toBe('trx-1');
+    expect(updates[0].update.notes).toBe('a note');
+  });
+
+  it('does not let a dropped or hard-blocked duplicate through', () => {
+    const duplicate = {
+      kind: 'duplicate' as const,
+      code: 'FITID-DUP-001' as const,
+    };
+    const hard = {
+      kind: 'amount-mismatch' as const,
+      code: 'AMT-MISMATCH-001' as const,
+    };
+    const state = buildState([mkRow({ flags: [duplicate, hard] })]);
+    const edited = {
+      ...state,
+      rows: state.rows.map(row => ({
+        ...row,
+        edits: { ...row.edits, memo: 'a note' },
+      })),
+    };
+    const allowed = new Set(['row-0']);
+
+    // The hard block is a broken file, not a matter of trust: it still
+    // refuses the update.
+    expect(
+      buildUpdatePayload(edited, {
+        accountId: 'a-1',
+        matchedTransactionIds: MATCHED,
+        payees: PAYEES,
+        categories: CATEGORIES,
+        editedRowKeys: allowed,
+        allowDuplicateEditRowKeys: allowed,
+      }).updates,
+    ).toEqual([]);
+
+    // A row the user threw away is never written, whatever the gate says.
+    const dropped = {
+      ...edited,
+      rows: edited.rows.map(row => ({ ...row, decision: 'drop' as const })),
+    };
+    expect(
+      buildUpdatePayload(dropped, {
+        accountId: 'a-1',
+        matchedTransactionIds: MATCHED,
+        payees: PAYEES,
+        categories: CATEGORIES,
+        editedRowKeys: allowed,
+        allowDuplicateEditRowKeys: allowed,
+      }).updates,
+    ).toEqual([]);
   });
 });
 
