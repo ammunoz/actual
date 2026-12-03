@@ -110,9 +110,11 @@ import { RuledCell, useClearedByRuleLabel } from './RuledCell';
 import { RulePicker } from './RulePicker';
 import type { RulePickerItem } from './RulePicker';
 import {
+  coexistingPayeeRuleOutcome,
   coveredByPattern,
   existingRuleCovers,
   newRuleSeed,
+  payeeRulesCoveringVendor,
   rulesForRow,
   vendorPatternOf,
   widenRule,
@@ -1324,6 +1326,31 @@ export function ImportPage({
     accountNames.get(id) ?? t('Unknown account');
   const focused = rows[review.focusedIndex];
 
+  // The transfer target a RULE set on the focused row, if one did. The
+  // panes get this passed in: a ruled transfer carries no transfer edit on
+  // the row, so neither pane could find the target on its own.
+  const focusedRuledTransferAccountId = focused
+    ? ruledTransferAccountId(review.ruleEffects, focused, payeeRefs)
+    : undefined;
+  const focusedRuledTransferRuleId = focused
+    ? visibleEffectFor(review.ruleEffects, focused, 'payee')?.ruleId
+    : undefined;
+  const focusedRuledTransferRule = focusedRuledTransferRuleId
+    ? review.rules.find(rule => rule.id === focusedRuledTransferRuleId)
+    : undefined;
+  const focusedRuledTransferDescription = focusedRuledTransferRule
+    ? (() => {
+        const described = describeRule(
+          focusedRuledTransferRule,
+          { payeeNames, categoryNames },
+          t,
+        );
+        return described
+          ? `${described.from} → ${described.to}`
+          : t('a rule in this budget');
+      })()
+    : undefined;
+
   // The facts the EVIDENCE zone shows: the amount that will land, in
   // full (the list's column can truncate it), and the category's group.
   //
@@ -1582,7 +1609,10 @@ export function ImportPage({
   // vendor rule needs a vendor string and a payee, and the category
   // rule needs a payee BY ID — that is what its condition matches on.
   const focusedRules = focused
-    ? rulesForRow(focused, review.payees, review.categories)
+    ? rulesForRow(focused, review.payees, review.categories, {
+        transferAccountId: transferAccountFor(focused),
+        isRuledTransfer: focusedRuledTransferAccountId !== undefined,
+      })
     : undefined;
 
   /**
@@ -1635,14 +1665,24 @@ export function ImportPage({
         const from = described
           ? `${described.from} → ${described.to}`
           : t('a rule in this budget');
+        const widened = widenRule(existing, pattern, review.payees);
+        // A transfer rule is pulled to `pre` when widened. Say so: the
+        // item changes the rule's place in the order, not just its text.
+        const description =
+          widened.stage !== existing.stage
+            ? t(
+                'Widen existing rule: {{rule}} → contains {{value}} (moves the rule to run first)',
+                { rule: from, value: pattern.value },
+              )
+            : t('Widen existing rule: {{rule}} → contains {{value}}', {
+                rule: from,
+                value: pattern.value,
+              });
         items.push({
           kind: 'widen',
           id: `widen-${existing.id}-${id}`,
-          description: t('Widen existing rule: {{rule}} → contains {{value}}', {
-            rule: from,
-            value: pattern.value,
-          }),
-          rule: widenRule(existing, pattern),
+          description,
+          rule: widened,
           originalRule: existing,
         });
       }
@@ -1697,6 +1737,39 @@ export function ImportPage({
           : t('always transfer this vendor in this account'),
         transferRuleCreatedMessage,
       );
+      // A vendor→payee rule and the transfer rule both fire on this row.
+      // Which one lands depends on their stages and condition operators:
+      // `rankRules` runs the higher-scoring rule later within a stage, and
+      // a later stage always wins. Say which, rather than let the user
+      // discover the coexistence at the next import. Informational only —
+      // the transfer rule is still offered.
+      const coexisting = payeeRulesCoveringVendor(
+        review.rules,
+        focused.payeeRaw,
+      );
+      if (coexisting.length > 0) {
+        const outcome = coexistingPayeeRuleOutcome(
+          coexisting,
+          focusedRules.toTransfer,
+        );
+        const description =
+          outcome === 'payee'
+            ? t(
+                "A rule already sets this vendor's payee; it runs after the transfer rule and would override it.",
+              )
+            : outcome === 'undecided'
+              ? t(
+                  "Another rule also sets this vendor's payee; which one wins depends on rule order.",
+                )
+              : t(
+                  "A rule already sets this vendor's payee; the transfer rule runs after it and wins.",
+                );
+        items.push({
+          kind: 'warning',
+          id: 'transfer-payee-rule-coexistence',
+          description,
+        });
+      }
     }
     if (focusedRules?.vendorToPayee) {
       offer(
@@ -1853,7 +1926,7 @@ export function ImportPage({
       void widenRuleInReview(item.rule, item.originalRule);
       return;
     }
-    if (item.kind === 'covered') return;
+    if (item.kind === 'covered' || item.kind === 'warning') return;
     openRuleEditor(item.ruleId);
   };
 
@@ -4047,6 +4120,11 @@ export function ImportPage({
                 // A rule that controls the amount changes what the row
                 // will hold, so the legs have to add up to THAT.
                 targetAmountCents={focusedRuledAmount}
+                // The rule-aware target, so a transfer a rule made is
+                // refused as well as one the user set. The wording says
+                // which, because editing the row cannot undo a rule.
+                transferAccountId={transferAccountFor(focused)}
+                transferSetByRule={focusedRuledTransferAccountId !== undefined}
                 onCommit={(edits: PreviewEdits) => {
                   // A row that is already in the budget can be split:
                   // the apply step rewrites the legs of the transaction
@@ -4067,6 +4145,10 @@ export function ImportPage({
                 // IN: a transaction cannot transfer to the account it is
                 // in. The row's account is the one that counts.
                 sourceAccountId={focused.accountId}
+                // A rule-set transfer is locked: the pane shows the rule's
+                // target and refuses edits that apply would override.
+                ruledTransferAccountId={focusedRuledTransferAccountId}
+                ruledByRuleDescription={focusedRuledTransferDescription}
                 onCommit={(edits: PreviewEdits) => {
                   review.edit(review.focusedIndex, edits);
                   openPane(null);
@@ -4081,6 +4163,7 @@ export function ImportPage({
                 items={pane.items}
                 onPick={pickRuleItem}
                 rawVendor={focused?.payeeRaw}
+                payees={review.payees}
               />
             ) : null}
           </View>

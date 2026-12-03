@@ -30,7 +30,7 @@ const withNew: readonly RulePickerItem[] = [
 
 function renderPicker() {
   const onPick = vi.fn();
-  render(<RulePicker items={items} onPick={onPick} />);
+  render(<RulePicker items={items} onPick={onPick} payees={[]} />);
   const buttons = screen.getAllByTestId('import-review-rule-item');
   const picker = screen.getByTestId('import-review-rule-picker');
   return { onPick, buttons, picker };
@@ -38,7 +38,7 @@ function renderPicker() {
 
 function renderPickerWithNew() {
   const onPick = vi.fn();
-  render(<RulePicker items={withNew} onPick={onPick} />);
+  render(<RulePicker items={withNew} onPick={onPick} payees={[]} />);
   const buttons = screen.getAllByTestId('import-review-rule-item');
   const newButton = screen.getByTestId('import-review-rule-create-new');
   const picker = screen.getByTestId('import-review-rule-picker');
@@ -166,6 +166,7 @@ describe('the rule picker', () => {
         items={[vendorCreate(), ...extra]}
         onPick={onPick}
         rawVendor={rawVendor}
+        payees={[]}
       />,
     );
     const picker = screen.getByTestId('import-review-rule-picker');
@@ -489,7 +490,7 @@ describe('the rule picker', () => {
       },
       { kind: 'new', id: 'create-new-rule', description: 'Add new rule' },
     ];
-    render(<RulePicker items={mixed} onPick={vi.fn()} />);
+    render(<RulePicker items={mixed} onPick={vi.fn()} payees={[]} />);
     const edit = screen.getAllByTestId('import-review-rule-item')[0];
     const create = screen.getByTestId('import-review-rule-new');
     const blank = screen.getByTestId('import-review-rule-create-new');

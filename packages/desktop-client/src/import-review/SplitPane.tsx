@@ -9,7 +9,6 @@ import { View } from '@actual-app/components/view';
 import {
   addLeg,
   effectiveAmountCents,
-  effectiveTransferAccountId,
   MAX_SPLIT_LEGS,
   seedSplit,
   validateSplit,
@@ -56,6 +55,22 @@ export type SplitPaneProps = {
    * unimportable with a message that never mentioned the rule.
    */
   targetAmountCents?: number;
+  /**
+   * The transfer target that ACTUALLY applies to the row, if any.
+   *
+   * The pane is passed this from `ImportPage`, which uses the rule-aware
+   * helper: a rule that sets a transfer payee makes the row a transfer
+   * whatever the row's edits say. The pane itself has no rule state, so it
+   * cannot discover that on its own.
+   */
+  transferAccountId?: string | undefined;
+  /**
+   * The transfer was set by a RULE, not by the row's edits.
+   *
+   * Only changes the refusal's wording: the user has to be told a rule
+   * made the row a transfer, because editing the row will not undo it.
+   */
+  transferSetByRule?: boolean | undefined;
   /**
    * Commit the split.
    *
@@ -112,6 +127,8 @@ export function SplitPane({
   row,
   categories,
   targetAmountCents,
+  transferAccountId,
+  transferSetByRule,
   onCommit,
 }: SplitPaneProps) {
   const { t } = useTranslation();
@@ -268,10 +285,11 @@ export function SplitPane({
   const commit = () => {
     const source = legs.map(draft => draft.leg);
 
-    // The transfer rule is checked here as well as at the apply step: a
-    // row is EITHER a transfer OR a split, and the user is better served
-    // by being told now than by an import that stops.
-    if (effectiveTransferAccountId(row) !== undefined) {
+    // The transfer is checked here as well as at the apply step: a row is
+    // EITHER a transfer OR a split, and the user is better served by being
+    // told now than by an import that stops. The caller's target is the
+    // RULE-AWARE one, so a transfer a rule made is refused too.
+    if (transferAccountId !== undefined) {
       setProblem('SPLIT-006');
       return;
     }
@@ -502,7 +520,9 @@ export function SplitPane({
             ? t('Leg {{number}} has no category', {
                 number: firstUncategorizedIndex + 1,
               })
-            : splitErrorMessage(problem, t)}
+            : problem === 'SPLIT-006' && transferSetByRule
+              ? t('A rule makes this row a transfer, so it cannot be split')
+              : splitErrorMessage(problem, t)}
         </Text>
       ) : null}
 

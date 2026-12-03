@@ -13,6 +13,7 @@ import type { RuledField } from './rule-effects';
 import type { ReviewRule, VendorRulePattern } from './rules';
 import { vendorPatternOf, withVendorPattern } from './rules';
 import { TextField } from './TextField';
+import type { ReviewPayee } from './types';
 
 export type RulePickerItem =
   | {
@@ -67,6 +68,14 @@ export type RulePickerItem =
       description: string;
     }
   | {
+      /** An informational line: two rules will both fire on this row. */
+      kind: 'warning';
+      /** A stable id for the item. */
+      id: string;
+      /** What the user should know, in their own words. */
+      description: string;
+    }
+  | {
       /** Open a blank rule in upstream's own editor. */
       kind: 'new';
       /** A stable id for the item. */
@@ -82,6 +91,11 @@ export type RulePickerProps = {
   onPick: (item: RulePickerItem) => void;
   /** The row's raw vendor string, for the "won't match this row" warning. */
   rawVendor?: string;
+  /**
+   * The budget's payees, so an edited transfer rule keeps its `pre` stage
+   * only when its payee really is a transfer payee.
+   */
+  payees: readonly ReviewPayee[];
 };
 
 /** The order a pattern's operator cycles in on `o`. */
@@ -144,7 +158,12 @@ function patternMissesRow(
  * different kind of thing from editing one, and the user should not have
  * to read carefully to tell them apart.
  */
-export function RulePicker({ items, onPick, rawVendor }: RulePickerProps) {
+export function RulePicker({
+  items,
+  onPick,
+  rawVendor,
+  payees,
+}: RulePickerProps) {
   const { t } = useTranslation();
 
   const buttonRefs = useRef<(HTMLButtonElement | null)[]>([]);
@@ -264,6 +283,10 @@ export function RulePicker({ items, onPick, rawVendor }: RulePickerProps) {
     (item): item is Extract<RulePickerItem, { kind: 'covered' }> =>
       item.kind === 'covered',
   );
+  const warnings = items.filter(
+    (item): item is Extract<RulePickerItem, { kind: 'warning' }> =>
+      item.kind === 'warning',
+  );
   const news = items.filter(
     (item): item is Extract<RulePickerItem, { kind: 'new' }> =>
       item.kind === 'new',
@@ -280,7 +303,7 @@ export function RulePicker({ items, onPick, rawVendor }: RulePickerProps) {
     if (!pattern) return item;
     return {
       ...item,
-      rule: withVendorPattern(item.rule, pattern),
+      rule: withVendorPattern(item.rule, pattern, payees),
     };
   };
 
@@ -340,7 +363,10 @@ export function RulePicker({ items, onPick, rawVendor }: RulePickerProps) {
         </Button>
       ))}
 
-      {creates.length > 0 || widens.length > 0 || news.length > 0 ? (
+      {creates.length > 0 ||
+      widens.length > 0 ||
+      warnings.length > 0 ||
+      news.length > 0 ? (
         <>
           <View
             style={{
@@ -444,6 +470,15 @@ export function RulePicker({ items, onPick, rawVendor }: RulePickerProps) {
               key={item.id}
               data-testid="import-review-rule-covered"
               style={{ color: theme.pageTextSubdued }}
+            >
+              {item.description}
+            </Text>
+          ))}
+          {warnings.map(item => (
+            <Text
+              key={item.id}
+              data-testid="import-review-rule-warning"
+              style={{ color: theme.warningText }}
             >
               {item.description}
             </Text>

@@ -120,20 +120,24 @@ export function vendorToPayeeRule(
 export function withVendorPattern(
   rule: ReviewRule,
   pattern: VendorRulePattern,
+  payees: readonly ReviewPayee[],
 ): ReviewRule {
   if (
     !rule.conditions.some(condition => condition.field === 'imported_payee')
   ) {
     return rule;
   }
-  return {
-    ...rule,
-    conditions: rule.conditions.map(condition =>
-      condition.field === 'imported_payee'
-        ? { ...condition, op: pattern.op, value: pattern.value }
-        : condition,
-    ),
-  };
+  return forceTransferStage(
+    {
+      ...rule,
+      conditions: rule.conditions.map(condition =>
+        condition.field === 'imported_payee'
+          ? { ...condition, op: pattern.op, value: pattern.value }
+          : condition,
+      ),
+    },
+    payees,
+  );
 }
 
 /**
@@ -304,6 +308,7 @@ function setsOnce(
 export function ruleToWrite(
   rules: readonly RuleEntity[],
   rule: ReviewRule,
+  payees: readonly ReviewPayee[],
 ): {
   method: 'rule-add' | 'rule-update' | 'none';
   rule: ReviewRule | RuleEntity;
@@ -341,10 +346,16 @@ export function ruleToWrite(
 
   return {
     method: 'rule-update',
-    rule: {
-      ...existing,
-      actions: [...kept, ...rule.actions],
-    },
+    // An existing transfer rule can sit in a later stage (upstream's own
+    // category rules use `null`). Amending it must pull it back to `pre`,
+    // or a later rule could override the transfer at apply.
+    rule: forceTransferStage(
+      {
+        ...existing,
+        actions: [...kept, ...rule.actions],
+      },
+      payees,
+    ),
   };
 }
 
@@ -382,6 +393,59 @@ export function sameActions(
     }
     return !('field' in other);
   });
+}
+
+/**
+ * Whether a rule is a TRANSFER rule, not just shaped like one.
+ *
+ * The account + vendor conditions and a `payee` action are the shape the
+ * review's transfer rule has, but a hand-authored rule can have the same
+ * shape and set an ORDINARY payee. Only the budget's payee list tells the
+ * two apart: a transfer payee has `transferAcct` set. A rule that sets an
+ * ordinary payee must keep whatever stage its author gave it.
+ */
+export function isTransferRule(
+  rule: Pick<NewRuleEntity, 'conditions' | 'actions'>,
+  payees: readonly ReviewPayee[],
+): boolean {
+  const hasAccount = rule.conditions.some(
+    condition => condition.field === 'account' && condition.op === 'is',
+  );
+  const hasVendor = rule.conditions.some(
+    condition => condition.field === 'imported_payee',
+  );
+  if (!hasAccount || !hasVendor) return false;
+  return rule.actions.some(action => {
+    if (
+      action.op !== 'set' ||
+      !('field' in action) ||
+      action.field !== 'payee'
+    ) {
+      return false;
+    }
+    return payees.some(
+      payee => payee.id === action.value && payee.transferAcct != null,
+    );
+  });
+}
+
+/**
+ * Force a transfer rule into the `pre` stage.
+ *
+ * Every stage runs during import, in `pre` → normal → `post` order, and the
+ * LAST rule to act wins. A transfer rule left in a later stage could be
+ * overridden by a rule the review never saw, so a transfer rule must always
+ * be `pre`. An amend (`ruleToWrite`) keeps the existing rule's stage, and a
+ * widen (`widenRule`) keeps it too — both have to be corrected. Payees are
+ * needed so a scoped ordinary-payee rule isn't mistaken for a transfer.
+ */
+function forceTransferStage<
+  T extends Pick<NewRuleEntity, 'stage' | 'conditions' | 'actions'>,
+>(rule: T, payees: readonly ReviewPayee[]): T {
+  if (rule.stage !== 'pre' && isTransferRule(rule, payees)) {
+    return { ...rule, stage: 'pre' };
+  }
+  return rule;
 }
 
 /**
@@ -445,9 +509,11 @@ export function coveredByPattern(
 /**
  * The existing rule with its `is <raw>` condition widened to a pattern.
  *
- * Only the condition changes: the id, the stage, the other conditions and
- * every action are kept, so the widened rule is the SAME rule in upstream's
- * eyes. It is written with `rule-update`, not `rule-add`.
+ * Only the condition changes: the id, the other conditions and every action
+ * are kept, so the widened rule is the SAME rule in upstream's eyes. It is
+ * written with `rule-update`, not `rule-add`. The one exception is the
+ * STAGE of a transfer rule: it is pulled to `pre` so a later rule cannot
+ * override the transfer.
  *
  * The pattern is a `VendorPattern` (`is` or `contains`) — never `matches`:
  * widening to a regex would change what the rule matches in ways the
@@ -456,15 +522,19 @@ export function coveredByPattern(
 export function widenRule(
   existing: RuleEntity,
   pattern: VendorPattern,
+  payees: readonly ReviewPayee[],
 ): RuleEntity {
-  return {
-    ...existing,
-    conditions: existing.conditions.map(condition =>
-      condition.field === 'imported_payee'
-        ? { ...condition, op: pattern.op, value: pattern.value }
-        : condition,
-    ),
-  };
+  return forceTransferStage(
+    {
+      ...existing,
+      conditions: existing.conditions.map(condition =>
+        condition.field === 'imported_payee'
+          ? { ...condition, op: pattern.op, value: pattern.value }
+          : condition,
+      ),
+    },
+    payees,
+  );
 }
 
 /**
@@ -516,6 +586,142 @@ export function existingRuleCovers(
 }
 
 /**
+ * Every existing rule that sets this vendor's payee, whatever else it says.
+ *
+ * Used for the informational warning beside a new transfer rule: several
+ * payee rules and a transfer rule can all fire on the same row. The caller
+ * uses `coexistingPayeeRuleOutcome` to say which one actually lands — the
+ * LAST-running matching rule wins, not the first one in the list.
+ *
+ * The action's VALUE is deliberately ignored (unlike `existingRuleCovers`):
+ * any payee action conflicts with a transfer, not just the same one. The
+ * `imported_payee` condition is still required, so a payee rule that
+ * matches on the payee field alone is not a warning.
+ */
+export function payeeRulesCoveringVendor(
+  rules: readonly RuleEntity[],
+  rawVendor: string,
+): RuleEntity[] {
+  const raw = rawVendor.toLowerCase();
+  return rules.filter(rule => {
+    const hasVendor = rule.conditions.some(condition => {
+      if (condition.field !== 'imported_payee') return false;
+      if (typeof condition.value !== 'string') return false;
+      const value = condition.value.toLowerCase();
+      return condition.op === 'is'
+        ? value === raw
+        : condition.op === 'contains'
+          ? raw.includes(value)
+          : false;
+    });
+    if (!hasVendor) return false;
+    return rule.actions.some(
+      action =>
+        action.op === 'set' &&
+        'field' in action &&
+        (action.field === 'payee' || action.field === 'payee_name'),
+    );
+  });
+}
+
+/**
+ * The score `rankRules` gives a rule, in the part that decides the order
+ * WITHIN a stage.
+ *
+ * Mirrored from `computeScore` in
+ * `packages/loot-core/src/server/rules/rule-utils.ts`: a weight per
+ * condition's operator — `is`/`isNot` 10, `oneOf`/`notOneOf` 9,
+ * `isapprox`/`isbetween` 5, comparisons 1, everything else 0 — DOUBLED when
+ * every condition is an exact-ish operator (`is`, `isNot`, `isapprox`,
+ * `oneOf`, `notOneOf`). `_rankRules` in the same file sorts ascending by
+ * this score, so the HIGHER score acts later and wins. Keep this table in
+ * step with upstream; the pinning test in `rules.test.ts` checks it.
+ */
+export function rankScore(rule: {
+  conditions: readonly { op: string }[];
+}): number {
+  const exactOps = new Set(['is', 'isNot', 'isapprox', 'oneOf', 'notOneOf']);
+  const weights: Record<string, number> = {
+    is: 10,
+    isNot: 10,
+    oneOf: 9,
+    notOneOf: 9,
+    isapprox: 5,
+    isbetween: 5,
+    gt: 1,
+    gte: 1,
+    lt: 1,
+    lte: 1,
+  };
+  const score = rule.conditions.reduce(
+    (total, condition) => total + (weights[condition.op] ?? 0),
+    0,
+  );
+  return rule.conditions.every(condition => exactOps.has(condition.op))
+    ? score * 2
+    : score;
+}
+
+/** Which of two coexisting rules acts last, and therefore wins. */
+export type RuleOrderOutcome = 'transfer' | 'payee' | 'undecided';
+
+/** A comparable rule: only its stage and conditions decide its rank. */
+type RankedRule = {
+  stage: string | null;
+  conditions: readonly { op: string }[];
+};
+
+function stageRank(stage: string | null): number {
+  return stage === 'pre' ? 0 : stage === 'post' ? 2 : 1;
+}
+
+/**
+ * Which of two coexisting rules acts LAST, and therefore wins.
+ *
+ * `rankRules` runs every `pre` rule, then the ordinary ones, then `post`;
+ * within a stage it runs them in ascending score order. So a payee rule wins
+ * when its stage comes later, or when the stages match and its score is
+ * higher; it loses in the mirror case. On an exact tie upstream falls back
+ * to comparing rule ids — but the transfer rule being OFFERED has no id yet
+ * (it is created when the user picks it), so the tie is `undecided`.
+ */
+export function payeeRuleWinsOverTransfer(
+  payeeRule: RankedRule,
+  transferRule: RankedRule,
+): RuleOrderOutcome {
+  const payee = stageRank(payeeRule.stage);
+  const transfer = stageRank(transferRule.stage);
+  if (payee !== transfer) return payee > transfer ? 'payee' : 'transfer';
+  const payeeScore = rankScore(payeeRule);
+  const transferScore = rankScore(transferRule);
+  if (payeeScore !== transferScore) {
+    return payeeScore > transferScore ? 'payee' : 'transfer';
+  }
+  return 'undecided';
+}
+
+/**
+ * The outcome against ALL payee rules that fire on this vendor.
+ *
+ * The latest-running matching payee rule is the one that could override the
+ * transfer: if any beats it, the payee wins; failing that, a tie is still
+ * undecided (the tie is broken by ids, one of which does not exist yet);
+ * only when every matching payee rule loses does the transfer win.
+ */
+export function coexistingPayeeRuleOutcome(
+  payeeRules: readonly RankedRule[],
+  transferRule: RankedRule,
+): RuleOrderOutcome {
+  let outcome: RuleOrderOutcome = 'transfer';
+  for (const rule of payeeRules) {
+    const single = payeeRuleWinsOverTransfer(rule, transferRule);
+    if (single === 'payee') return 'payee';
+    if (single === 'undecided') outcome = 'undecided';
+  }
+  return outcome;
+}
+
+/**
  * The payee the row would be imported with.
  *
  * The precedence is the payload builder's, so the rule says the same
@@ -531,8 +737,9 @@ export function existingRuleCovers(
 export function rowPayeeTarget(
   row: PreviewRow,
   payees: readonly ReviewPayee[],
+  isRuledTransfer = false,
 ): PayeeTarget | undefined {
-  if (effectiveTransferAccountId(row)) return undefined;
+  if (isRuledTransfer || effectiveTransferAccountId(row)) return undefined;
 
   const chosen = row.edits.payeeCanonical;
   if (chosen !== undefined) {
@@ -631,6 +838,20 @@ export function rulesForRow(
   row: PreviewRow,
   payees: readonly ReviewPayee[],
   categories: readonly ReviewCategory[],
+  opts: {
+    /**
+     * The rule-aware transfer target, passed in by the caller. When given,
+     * it replaces the core helper's answer: a rule that set a transfer
+     * payee owns the row's transfer whatever the edits say.
+     */
+    transferAccountId?: string | undefined;
+    /**
+     * Whether a RULE made this row a transfer. A row already ruled as a
+     * transfer must not be offered a second, contradicting transfer rule —
+     * the rule engine already owns the payee.
+     */
+    isRuledTransfer?: boolean | undefined;
+  } = {},
 ): RowRules {
   const out: RowRules = {};
 
@@ -638,7 +859,12 @@ export function rulesForRow(
   // match the same raw vendor string, so both say the same thing about it.
   const pattern = deriveVendorPattern(row.payeeRaw);
 
-  const transferAccountId = effectiveTransferAccountId(row);
+  // A row already ruled into a transfer gets no contradictory "always
+  // transfer to <detected>" rule: the rule already owns the payee, and a
+  // second rule would fight it rather than teach anything new.
+  const transferAccountId = opts.isRuledTransfer
+    ? undefined
+    : (opts.transferAccountId ?? effectiveTransferAccountId(row));
   if (transferAccountId && row.payeeRaw.trim() !== '') {
     const transferPayee = payees.find(
       payee => payee.transferAcct === transferAccountId,
@@ -648,7 +874,7 @@ export function rulesForRow(
     }
   }
 
-  const target = rowPayeeTarget(row, payees);
+  const target = rowPayeeTarget(row, payees, opts.isRuledTransfer);
   if (target && row.payeeRaw.trim() !== '') {
     out.vendorToPayee = vendorToPayeeRule(pattern, target);
   }
