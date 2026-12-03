@@ -2,6 +2,7 @@ import type { PreviewRow } from '@actual-app/core/server/transactions/import/rev
 import { describe, expect, it } from 'vitest';
 
 import { initialChainContext, nextChainField } from './chain-mode';
+import type { ChainTransferOpts } from './chain-mode';
 import type { EditorMode } from './editor-mode';
 import type { RuledField } from './rule-effects';
 
@@ -47,9 +48,15 @@ function next(
   row: PreviewRow,
   ruledFields: ReadonlySet<RuledField> = NO_RULES,
   hasAmountFlag = false,
+  transferOpts: ChainTransferOpts = {},
 ): EditorMode | undefined {
-  const context = initialChainContext(row, ruledFields, hasAmountFlag);
-  return nextChainField(current, context, row, ruledFields);
+  const context = initialChainContext(
+    row,
+    ruledFields,
+    hasAmountFlag,
+    transferOpts,
+  );
+  return nextChainField(current, context, row, ruledFields, transferOpts);
 }
 
 describe('nextChainField', () => {
@@ -61,6 +68,17 @@ describe('nextChainField', () => {
     // A transfer has no category of its own: the account it transfers to
     // is the category.
     expect(next('payee', transferRow())).toBe('memo');
+  });
+
+  it('skips the category on a rule-made transfer the row does not carry', () => {
+    // A rule named a hidden transfer payee, so the row has no transfer
+    // fields of its own. The caller supplies the effective account id.
+    const row = mkRow();
+    expect(
+      next('payee', row, NO_RULES, false, { transferAccountId: 'a-savings' }),
+    ).toBe('memo');
+    // Without it, the row looks ordinary and keeps its category stop.
+    expect(next('payee', row)).toBe('category');
   });
 
   it('skips the category on a split row', () => {
@@ -149,6 +167,19 @@ describe('initialChainContext', () => {
 
   it('skips the category on a transfer row', () => {
     expect(initialChainContext(transferRow(), NO_RULES, false)).toEqual({
+      remaining: ['payee', 'memo'],
+    });
+  });
+
+  it('skips the category on a rule-made transfer', () => {
+    // The rule's transfer is supplied by the caller, not carried by the
+    // row. An explicit no-transfer id leaves the category in the chain.
+    expect(
+      initialChainContext(mkRow(), NO_RULES, false, {
+        transferAccountId: 'a-savings',
+      }),
+    ).toEqual({ remaining: ['payee', 'memo'] });
+    expect(initialChainContext(transferRow(), NO_RULES, false, {})).toEqual({
       remaining: ['payee', 'memo'],
     });
   });

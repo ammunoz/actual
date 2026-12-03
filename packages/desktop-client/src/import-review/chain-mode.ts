@@ -58,13 +58,39 @@ export type ChainContext = {
 };
 
 /**
+ * The transfer information the chain needs from the caller.
+ *
+ * The core `effectiveTransferAccountId` reads only the row's edits and the
+ * resolver's auto-detect. A rule can make a row a transfer by naming a
+ * hidden transfer payee, which the row itself does not carry. That is a
+ * CLIENT concern (rule effects never enter the core `PreviewRow`), so the
+ * caller supplies the effective transfer account id and this module stays
+ * pure and independent of rule state.
+ *
+ * When the option is absent the chain falls back to the core helper, for
+ * callers that have no rule effects to consult.
+ */
+export type ChainTransferOpts = {
+  /** The effective transfer account id, rule-aware when rules are in play. */
+  readonly transferAccountId?: string;
+};
+
+/**
  * Pure: whether the row's category is part of the chain.
  *
  * A transfer row has no category of its own — the account it transfers to
  * is the category — and a split's legs carry their own categories, so the
  * parent has none to set.
  */
-function hasChainCategory(row: PreviewRow): boolean {
+function hasChainCategory(
+  row: PreviewRow,
+  transferAccountId?: string,
+): boolean {
+  // The caller's value wins: it can see a transfer a rule made that the
+  // row itself does not carry. An explicit `undefined` from a caller that
+  // has checked and found no transfer falls through to the row's own
+  // edits, which is the right answer for a caller with no rule state.
+  if (transferAccountId !== undefined) return false;
   if (effectiveTransferAccountId(row) !== undefined) return false;
   if (isSplitRow(row.edits)) return false;
   return true;
@@ -81,6 +107,7 @@ function chainFields(
   row: PreviewRow,
   ruledFields: ReadonlySet<RuledField>,
   hasAmountFlag: boolean,
+  transferOpts: ChainTransferOpts = {},
 ): readonly EditorMode[] {
   return CHAIN_ORDER.filter(mode => {
     if (mode === 'amount' && !hasAmountFlag) return false;
@@ -91,7 +118,12 @@ function chainFields(
     // A field a RULE owns is not the user's to change, so the chain does
     // not stop there.
     if (ruledFields.has(RULED_FIELD_FOR_MODE[mode])) return false;
-    if (mode === 'category' && !hasChainCategory(row)) return false;
+    if (
+      mode === 'category' &&
+      !hasChainCategory(row, transferOpts.transferAccountId)
+    ) {
+      return false;
+    }
     return true;
   });
 }
@@ -112,8 +144,11 @@ export function initialChainContext(
   row: PreviewRow,
   ruledFields: ReadonlySet<RuledField>,
   hasAmountFlag: boolean,
+  transferOpts: ChainTransferOpts = {},
 ): ChainContext {
-  return { remaining: chainFields(row, ruledFields, hasAmountFlag) };
+  return {
+    remaining: chainFields(row, ruledFields, hasAmountFlag, transferOpts),
+  };
 }
 
 /**
@@ -141,6 +176,7 @@ export function nextChainField(
   context: ChainContext,
   row: PreviewRow,
   ruledFields: ReadonlySet<RuledField>,
+  transferOpts: ChainTransferOpts = {},
 ): EditorMode | undefined {
   const fields = context.remaining.filter(mode => {
     // A field a RULE owns is not the user's to change, so the chain does
@@ -149,7 +185,12 @@ export function nextChainField(
     if (ruledFields.has(RULED_FIELD_FOR_MODE[mode])) return false;
     // The category belongs to the row, not to the chain: a row that has
     // become an ordinary transaction needs one.
-    if (mode === 'category' && !hasChainCategory(row)) return false;
+    if (
+      mode === 'category' &&
+      !hasChainCategory(row, transferOpts.transferAccountId)
+    ) {
+      return false;
+    }
     return true;
   });
   const index = fields.indexOf(current);

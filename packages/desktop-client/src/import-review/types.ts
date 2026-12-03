@@ -3,8 +3,9 @@
  *
  * The domain types (flags, rows, resolver results) live in the core layer
  * and are re-exported here so the UI imports from one place. This file adds
- * only the types that are genuinely client-side: the shape of the apply
- * payload and the review UI's own state.
+ * only what is genuinely client-side: the shape of the apply payload, the
+ * review UI's own state, and the one shared payee adapter (`toPayeeRefs`)
+ * that every payee-aware helper needs.
  */
 
 import type {
@@ -34,6 +35,22 @@ export type ReviewPayeeRef = {
   /** Set for the hidden per-account payee Actual keeps for transfers. */
   transfer_acct?: string | null;
 };
+
+/**
+ * The budget's payees in the shape the payload builder and rule helpers
+ * need. The review spells the transfer account `transferAcct`; those
+ * helpers spell it `transfer_acct`, so the two lists are adapted once at
+ * the boundary rather than at every call site.
+ */
+export function toPayeeRefs(
+  payees: readonly ReviewPayee[],
+): readonly ReviewPayeeRef[] {
+  return payees.map(p => ({
+    id: p.id,
+    name: p.name,
+    transfer_acct: p.transferAcct,
+  }));
+}
 
 export type {
   Flag,

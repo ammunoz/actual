@@ -100,8 +100,7 @@ import {
 } from './split-reconcile';
 import type { SplitTransactionUpdate } from './split-reconcile';
 import { transferErrorMessage } from './transfer-error-labels';
-import type { ReviewPayeeRef } from './types';
-import { OFX_IDENTITY_MAP_PREF, VENDOR_MAP_PREF } from './types';
+import { OFX_IDENTITY_MAP_PREF, toPayeeRefs, VENDOR_MAP_PREF } from './types';
 import { useCustomSyncedPref } from './use-custom-synced-pref';
 import { useImportSession } from './use-import-session';
 
@@ -537,17 +536,6 @@ export function toReviewRows(
       ...(flags.length > 0 && { flags }),
     };
   });
-}
-
-/**
- * The budget's payees, in the shape the payload builder needs.
- */
-function payeeRefs(payees: readonly ReviewPayee[]): readonly ReviewPayeeRef[] {
-  return payees.map(p => ({
-    id: p.id,
-    name: p.name,
-    transfer_acct: p.transferAcct,
-  }));
 }
 
 /**
@@ -1000,7 +988,7 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
             { rows: accountRows, trustLevel: trustLevelRef.current },
             {
               accountId,
-              payees: payeeRefs(payeeList),
+              payees: toPayeeRefs(payeeList),
               categories: categoryList.map(c => ({ id: c.id })),
             },
           ) as ImportTransactionEntity[],
@@ -1183,7 +1171,7 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
               { rows, trustLevel: trustLevelRef.current },
               {
                 accountId,
-                payees: payeeRefs(payees),
+                payees: toPayeeRefs(payees),
                 categories: categories.map(category => ({ id: category.id })),
               },
             ) as ImportTransactionEntity[],
@@ -2433,7 +2421,7 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
       // A rule can name a hidden transfer payee, which makes the row a
       // transfer the resolver never saw. The gate needs to see that so
       // `unknown-payee` does not hold the row.
-      const references = payeeRefs(payees);
+      const references = toPayeeRefs(payees);
       const gateOpts = {
         livePayeeNames,
         isRuledTransfer: isRuledTransfer(ruleEffectsRef.current, references),
@@ -2517,7 +2505,7 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
       const { updates } = buildUpdatePayload(liveState, {
         accountId,
         matchedTransactionIds: effectiveMatched,
-        payees: payeeRefs(payees),
+        payees: toPayeeRefs(payees),
         categories: categories.map(c => ({ id: c.id })),
         editedRowKeys: editedRowKeys.current,
         allowDuplicateEditRowKeys: new Set(duplicateMatches.keys()),
@@ -2548,7 +2536,7 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
 
       const payload = buildApplyPayload(liveState, {
         accountId,
-        payees: payeeRefs(payees),
+        payees: toPayeeRefs(payees),
         categories: categories.map(c => ({ id: c.id })),
         updatedRowKeys,
         // A field a rule controls goes out with the RULE's value, so the
@@ -2846,7 +2834,7 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
       livePayeeNames,
       // A ruled transfer has an existing payee, so it is not held by the
       // payee-uncertainty flags.
-      isRuledTransfer: isRuledTransfer(ruleEffects, payeeRefs(payees)),
+      isRuledTransfer: isRuledTransfer(ruleEffects, toPayeeRefs(payees)),
     };
 
     // The rows are evaluated ONCE: the summary reads the same evaluations
