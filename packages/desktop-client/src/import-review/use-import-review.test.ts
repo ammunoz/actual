@@ -7,6 +7,8 @@ import type { RuleEntity } from '@actual-app/core/types/models/rule';
 import { configureStore } from '@reduxjs/toolkit';
 import { act, renderHook, waitFor } from '@testing-library/react';
 
+import { addNotification } from '#notifications/notificationsSlice';
+
 import { useCustomSyncedPref } from './use-custom-synced-pref';
 import {
   editsEqual,
@@ -313,7 +315,7 @@ describe('useImportReview', () => {
   });
 
   async function renderReview() {
-    const { wrapper } = testStore();
+    const { wrapper, dispatch } = testStore();
     const view = renderHook(
       () =>
         useImportReview({
@@ -324,7 +326,7 @@ describe('useImportReview', () => {
       { wrapper },
     );
     await waitFor(() => expect(view.result.current.status).toBe('reviewing'));
-    return view;
+    return { ...view, dispatch };
   }
 
   it('parses the file into rows', async () => {
@@ -1366,6 +1368,409 @@ describe('useImportReview', () => {
       expect.objectContaining({
         id: 'txn-1',
         notes: 'a note from the review',
+      }),
+    );
+  });
+
+  it('applies only the FIRST edited row of a duplicated FITID and warns about the rest', async () => {
+    // Both rows carry the same FITID as a transaction already in the
+    // budget. Neither is matched at parse time (an ambiguous FITID is left
+    // to the ordinary import, where the edits would be silently lost).
+    // On apply, the first edited row may update the transaction directly;
+    // the second keeps the ordinary path and is reported afterwards.
+    const duplicateParsed = {
+      transactions: [
+        {
+          imported_id: 'SAME',
+          date: '2026-09-07',
+          amount: -25,
+          imported_payee: 'Demo Vendor',
+        },
+        {
+          imported_id: 'SAME',
+          date: '2026-09-07',
+          amount: -30,
+          imported_payee: 'Demo Other',
+        },
+      ],
+      errors: [],
+    };
+    sendMock.mockImplementation((async (name: string) => {
+      switch (name) {
+        case 'payees-get':
+          return PAYEES;
+        case 'accounts-get':
+          return ACCOUNTS;
+        case 'rules-get':
+          return RULES;
+        case 'get-categories':
+          return CATEGORIES;
+        case 'transactions-parse-file':
+          return duplicateParsed;
+        case 'query':
+          return {
+            data: [{ id: 'txn-1', imported_id: 'SAME', account: 'a-1' }],
+            dependencies: [],
+          };
+        case 'transaction-update':
+          return {};
+        case 'transactions-import':
+          return {
+            updatedPreview: [],
+            added: [{ id: 'trx-new' }],
+            updated: [],
+            errors: [],
+          };
+        default:
+          throw new Error(`unexpected send: ${name}`);
+      }
+    }) as never);
+
+    const { result, dispatch } = await renderReview();
+    // An ambiguous FITID is not matched at review time.
+    expect(result.current.isAlreadyImported('row-0')).toBe(false);
+
+    act(() => {
+      result.current.edit(0, { memo: 'the edit that lands' });
+      result.current.edit(1, { memo: 'the edit that is lost' });
+    });
+
+    let applied: boolean | undefined;
+    await act(async () => {
+      applied = await result.current.apply();
+    });
+
+    expect(applied).toBe(true);
+    // Only the first edited row became a direct UPDATE. The second stayed
+    // on the import path (skipped by the gate), so its edit could not land.
+    const updates = sendMock.mock.calls.filter(
+      call => call[0] === 'transaction-update',
+    );
+    expect(updates).toHaveLength(1);
+    expect(updates[0][1]).toEqual(
+      expect.objectContaining({
+        id: 'txn-1',
+        notes: 'the edit that lands',
+      }),
+    );
+    // The review page navigates away on success, so the warning goes out
+    // as an app notification that survives the navigation.
+    expect(dispatch).toHaveBeenCalledWith(
+      addNotification({
+        notification: {
+          type: 'warning',
+          message:
+            'One edited row shares a transaction id with another row and was not applied',
+        },
+      }),
+    );
+  });
+
+  it('chooses no duplicate when every edited row is held, so nothing is written', async () => {
+    // The duplicate bypass is narrow: it lets the duplicate flag through
+    // and nothing else. An unknown payee is a hard block at cautious, so
+    // neither row is eligible, no duplicate is chosen at all, and neither
+    // the reconciliation path nor the direct-update path may write.
+    const duplicateParsed = {
+      transactions: [
+        {
+          imported_id: 'SAME',
+          date: '2026-09-07',
+          amount: -25,
+          imported_payee: '',
+        },
+        {
+          imported_id: 'SAME',
+          date: '2026-09-07',
+          amount: -30,
+          imported_payee: '',
+        },
+      ],
+      errors: [],
+    };
+    sendMock.mockImplementation((async (name: string, payload?: unknown) => {
+      switch (name) {
+        case 'payees-get':
+          return PAYEES;
+        case 'accounts-get':
+          return ACCOUNTS;
+        case 'rules-get':
+          return RULES;
+        case 'get-categories':
+          return CATEGORIES;
+        case 'transactions-parse-file':
+          return duplicateParsed;
+        case 'query': {
+          const opts = (payload as { tableOptions?: { splits?: string } })
+            .tableOptions;
+          if (opts?.splits === 'grouped') {
+            return {
+              data: [
+                {
+                  id: 'txn-1',
+                  account: 'a-1',
+                  date: '2026-09-07',
+                  amount: -2500,
+                  payee: 'p-2',
+                  is_parent: true,
+                  imported_id: 'SAME',
+                  subtransactions: [],
+                },
+              ],
+              dependencies: [],
+            };
+          }
+          return {
+            data: [{ id: 'txn-1', imported_id: 'SAME', account: 'a-1' }],
+            dependencies: [],
+          };
+        }
+        case 'transactions-batch-update':
+          return { added: [], updated: [], deleted: [] };
+        case 'transaction-update':
+          return {};
+        case 'transactions-import':
+          return {
+            updatedPreview: [],
+            added: [],
+            updated: [],
+            errors: [],
+          };
+        default:
+          throw new Error(`unexpected send: ${name}`);
+      }
+    }) as never);
+
+    const { result } = await renderReview();
+    expect(
+      result.current.evaluations
+        .get('row-0')
+        ?.flags.some(flag => flag.kind === 'unknown-payee'),
+    ).toBe(true);
+
+    act(() => {
+      result.current.edit(0, {
+        splits: [
+          { amountCents: -1500, categoryId: 'c-1' },
+          { amountCents: -1000, categoryId: 'c-1' },
+        ],
+      });
+      result.current.edit(1, { memo: 'another edit' });
+    });
+
+    let applied: boolean | undefined;
+    await act(async () => {
+      applied = await result.current.apply();
+    });
+
+    expect(applied).toBe(false);
+    // Neither path wrote the held row: no split reconciliation and no
+    // direct transaction update.
+    expect(sendMock).not.toHaveBeenCalledWith(
+      'transactions-batch-update',
+      expect.anything(),
+    );
+    expect(sendMock).not.toHaveBeenCalledWith(
+      'transaction-update',
+      expect.anything(),
+    );
+  });
+
+  it('applies a later edited duplicate when the first one was dropped', async () => {
+    const duplicateParsed = {
+      transactions: [
+        {
+          imported_id: 'SAME',
+          date: '2026-09-07',
+          amount: -25,
+          imported_payee: 'Demo Vendor',
+        },
+        {
+          imported_id: 'SAME',
+          date: '2026-09-07',
+          amount: -30,
+          imported_payee: 'Demo Other',
+        },
+      ],
+      errors: [],
+    };
+    sendMock.mockImplementation((async (name: string) => {
+      switch (name) {
+        case 'payees-get':
+          return PAYEES;
+        case 'accounts-get':
+          return ACCOUNTS;
+        case 'rules-get':
+          return RULES;
+        case 'get-categories':
+          return CATEGORIES;
+        case 'transactions-parse-file':
+          return duplicateParsed;
+        case 'query':
+          return {
+            data: [{ id: 'txn-1', imported_id: 'SAME', account: 'a-1' }],
+            dependencies: [],
+          };
+        case 'transaction-update':
+          return {};
+        case 'transactions-import':
+          return {
+            updatedPreview: [],
+            added: [{ id: 'trx-new' }],
+            updated: [],
+            errors: [],
+          };
+        default:
+          throw new Error(`unexpected send: ${name}`);
+      }
+    }) as never);
+
+    const { result, dispatch } = await renderReview();
+    act(() => {
+      result.current.edit(0, { memo: 'a dropped edit' });
+      result.current.decide(0, 'drop');
+      result.current.edit(1, { memo: 'the edit that lands' });
+    });
+
+    await act(async () => {
+      await result.current.apply();
+    });
+
+    const updates = sendMock.mock.calls.filter(
+      call => call[0] === 'transaction-update',
+    );
+    expect(updates).toHaveLength(1);
+    expect(updates[0][1]).toEqual(
+      expect.objectContaining({ id: 'txn-1', notes: 'the edit that lands' }),
+    );
+    // The dropped row has no edit to lose, so it is not warned about.
+    expect(dispatch).not.toHaveBeenCalledWith(
+      addNotification({
+        notification: { type: 'warning', message: expect.any(String) },
+      }),
+    );
+  });
+
+  it('warns about a held first row even when a later duplicate was applied', async () => {
+    const duplicateParsed = {
+      transactions: [
+        {
+          imported_id: 'SAME',
+          date: '2026-09-07',
+          amount: -25,
+          // No vendor string: `unknown-payee` blocks this row at cautious.
+          imported_payee: '',
+        },
+        {
+          imported_id: 'SAME',
+          date: '2026-09-07',
+          amount: -30,
+          imported_payee: 'Demo Vendor',
+        },
+      ],
+      errors: [],
+    };
+    sendMock.mockImplementation((async (name: string) => {
+      switch (name) {
+        case 'payees-get':
+          return PAYEES;
+        case 'accounts-get':
+          return ACCOUNTS;
+        case 'rules-get':
+          return RULES;
+        case 'get-categories':
+          return CATEGORIES;
+        case 'transactions-parse-file':
+          return duplicateParsed;
+        case 'query':
+          return {
+            data: [{ id: 'txn-1', imported_id: 'SAME', account: 'a-1' }],
+            dependencies: [],
+          };
+        case 'transaction-update':
+          return {};
+        case 'transactions-import':
+          return {
+            updatedPreview: [],
+            added: [{ id: 'trx-new' }],
+            updated: [],
+            errors: [],
+          };
+        default:
+          throw new Error(`unexpected send: ${name}`);
+      }
+    }) as never);
+
+    const { result, dispatch } = await renderReview();
+    act(() => {
+      result.current.edit(0, { memo: 'held edit' });
+      result.current.edit(1, { memo: 'applied edit' });
+    });
+
+    await act(async () => {
+      await result.current.apply();
+    });
+
+    const updates = sendMock.mock.calls.filter(
+      call => call[0] === 'transaction-update',
+    );
+    expect(updates).toHaveLength(1);
+    expect(updates[0][1]).toEqual(
+      expect.objectContaining({ id: 'txn-1', notes: 'applied edit' }),
+    );
+    expect(dispatch).toHaveBeenCalledWith(
+      addNotification({
+        notification: {
+          type: 'warning',
+          message:
+            'One edited row shares a transaction id with another row and was not applied',
+        },
+      }),
+    );
+  });
+
+  it('sends no warning notification when no edited row was skipped', async () => {
+    sendMock.mockImplementation((async (name: string) => {
+      switch (name) {
+        case 'payees-get':
+          return PAYEES;
+        case 'accounts-get':
+          return ACCOUNTS;
+        case 'rules-get':
+          return RULES;
+        case 'get-categories':
+          return CATEGORIES;
+        case 'transactions-parse-file':
+          return PARSED;
+        case 'query':
+          return {
+            data: [{ id: 'txn-1', imported_id: 'FITID-1', account: 'a-1' }],
+            dependencies: [],
+          };
+        case 'transaction-update':
+          return {};
+        case 'transactions-import':
+          return {
+            updatedPreview: [],
+            added: [{ id: 'trx-new' }],
+            updated: [],
+            errors: [],
+          };
+        default:
+          throw new Error(`unexpected send: ${name}`);
+      }
+    }) as never);
+
+    const { result, dispatch } = await renderReview();
+    act(() => {
+      result.current.edit(0, { memo: 'a note' });
+    });
+    await act(async () => {
+      await result.current.apply();
+    });
+    expect(dispatch).not.toHaveBeenCalledWith(
+      addNotification({
+        notification: { type: 'warning', message: expect.any(String) },
       }),
     );
   });

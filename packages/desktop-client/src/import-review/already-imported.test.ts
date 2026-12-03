@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { aqlQuery } from '#queries/aqlQuery';
 
 import {
+  countUnappliedEditedDuplicates,
   findImportedTransactions,
   matchRowsToTransactions,
 } from './already-imported';
@@ -280,5 +281,185 @@ describe('matchRowsToTransactions', () => {
 
     expect(matched.get('row-0')).toBe('txn-1');
     expect(matched.get('row-1')).toBe('txn-2');
+  });
+
+  it('matches the first EDITED row of a duplicated FITID', () => {
+    // The import's update path would throw both edits away. The first
+    // edited row is allowed to update the transaction directly; the second
+    // keeps the ordinary path so it cannot overwrite that update.
+    const rows = [
+      { previewKey: 'row-0', importedId: 'SAME', accountId: 'acct-1' },
+      { previewKey: 'row-1', importedId: 'SAME', accountId: 'acct-1' },
+    ];
+    const imported = new Map([['acct-1', new Map([['SAME', 'txn-1']])]]);
+
+    const matched = matchRowsToTransactions(rows, imported, {
+      editedRowKeys: new Set(['row-0', 'row-1']),
+    });
+
+    expect(matched.get('row-0')).toBe('txn-1');
+    expect(matched.has('row-1')).toBe(false);
+  });
+
+  it('picks the first edited row in FILE order, not the first row', () => {
+    // Only the second row was edited. It is the one whose edit would be
+    // lost, so it is the one that gets the match.
+    const rows = [
+      { previewKey: 'row-0', importedId: 'SAME', accountId: 'acct-1' },
+      { previewKey: 'row-1', importedId: 'SAME', accountId: 'acct-1' },
+      { previewKey: 'row-2', importedId: 'SAME', accountId: 'acct-1' },
+    ];
+    const imported = new Map([['acct-1', new Map([['SAME', 'txn-1']])]]);
+
+    const matched = matchRowsToTransactions(rows, imported, {
+      editedRowKeys: new Set(['row-1', 'row-2']),
+    });
+
+    expect(matched.get('row-1')).toBe('txn-1');
+    expect(matched.has('row-0')).toBe(false);
+    expect(matched.has('row-2')).toBe(false);
+  });
+
+  it('skips a dropped or ineligible edited row when choosing the duplicate', () => {
+    // A dropped first edit cannot claim the match: the later eligible edit
+    // must be the one applied, or both edits would be lost.
+    const rows = [
+      {
+        previewKey: 'row-0',
+        importedId: 'SAME',
+        accountId: 'acct-1',
+        decision: 'drop' as const,
+      },
+      { previewKey: 'row-1', importedId: 'SAME', accountId: 'acct-1' },
+    ];
+    const imported = new Map([['acct-1', new Map([['SAME', 'txn-1']])]]);
+
+    const matched = matchRowsToTransactions(rows, imported, {
+      editedRowKeys: new Set(['row-0', 'row-1']),
+      eligibleRowKeys: new Set(['row-1']),
+    });
+
+    expect(matched.has('row-0')).toBe(false);
+    expect(matched.get('row-1')).toBe('txn-1');
+  });
+
+  it('leaves a duplicated FITID alone when no row was edited', () => {
+    // A clean re-import of the same file must not rewrite the budget.
+    const rows = [
+      { previewKey: 'row-0', importedId: 'SAME', accountId: 'acct-1' },
+      { previewKey: 'row-1', importedId: 'SAME', accountId: 'acct-1' },
+    ];
+    const imported = new Map([['acct-1', new Map([['SAME', 'txn-1']])]]);
+
+    expect(
+      matchRowsToTransactions(rows, imported, {
+        editedRowKeys: new Set(),
+      }).size,
+    ).toBe(0);
+    // The old call shape (no edits at all) behaves the same way.
+    expect(matchRowsToTransactions(rows, imported).size).toBe(0);
+  });
+
+  it('never matches a duplicate that found no transaction', () => {
+    const rows = [
+      { previewKey: 'row-0', importedId: 'SAME', accountId: 'acct-1' },
+      { previewKey: 'row-1', importedId: 'SAME', accountId: 'acct-1' },
+    ];
+
+    expect(
+      matchRowsToTransactions(rows, new Map(), {
+        editedRowKeys: new Set(['row-0']),
+      }).size,
+    ).toBe(0);
+  });
+});
+
+describe('countUnappliedEditedDuplicates', () => {
+  const rows = [
+    { previewKey: 'row-0', importedId: 'SAME', accountId: 'acct-1' },
+    { previewKey: 'row-1', importedId: 'SAME', accountId: 'acct-1' },
+    { previewKey: 'row-2', importedId: 'OTHER', accountId: 'acct-1' },
+    { previewKey: 'row-3', importedId: 'SAME', accountId: 'acct-2' },
+  ];
+
+  it('counts every edited member of a duplicated group that was not applied', () => {
+    expect(
+      countUnappliedEditedDuplicates({
+        rows,
+        // row-0 and row-1 share SAME; row-2's FITID is unique; row-3's
+        // SAME belongs to another account and is alone there.
+        editedRowKeys: new Set(['row-0', 'row-1', 'row-2']),
+        appliedRowKeys: new Set(),
+      }),
+    ).toBe(2);
+  });
+
+  it('counts a held first row even when a later row was applied', () => {
+    expect(
+      countUnappliedEditedDuplicates({
+        rows,
+        editedRowKeys: new Set(['row-0', 'row-1']),
+        appliedRowKeys: new Set(['row-1']),
+      }),
+    ).toBe(1); // row-0's edit was lost
+  });
+
+  it('does not count a row whose FITID is unique in its account', () => {
+    expect(
+      countUnappliedEditedDuplicates({
+        rows,
+        editedRowKeys: new Set(['row-0', 'row-1', 'row-3']),
+        appliedRowKeys: new Set(['row-0', 'row-1']),
+      }),
+    ).toBe(0); // row-3 is the only SAME in its own account
+  });
+
+  it('counts each repeat when a FITID appears three times', () => {
+    const three = [
+      { previewKey: 'r0', importedId: 'SAME', accountId: 'acct-1' },
+      { previewKey: 'r1', importedId: 'SAME', accountId: 'acct-1' },
+      { previewKey: 'r2', importedId: 'SAME', accountId: 'acct-1' },
+    ];
+    expect(
+      countUnappliedEditedDuplicates({
+        rows: three,
+        editedRowKeys: new Set(['r0', 'r1', 'r2']),
+        appliedRowKeys: new Set(['r1']),
+      }),
+    ).toBe(2); // r0 and r2 are the unapplied edits
+  });
+
+  it('scopes repeats to their account', () => {
+    // The same FITID in another account is a different transaction.
+    expect(
+      countUnappliedEditedDuplicates({
+        rows,
+        editedRowKeys: new Set(['row-3']),
+        appliedRowKeys: new Set(),
+      }),
+    ).toBe(0);
+  });
+
+  it('does not count a row the user dropped', () => {
+    const dropped = rows.map(row =>
+      row.previewKey === 'row-1' ? { ...row, decision: 'drop' as const } : row,
+    );
+    expect(
+      countUnappliedEditedDuplicates({
+        rows: dropped,
+        editedRowKeys: new Set(['row-0', 'row-1']),
+        appliedRowKeys: new Set(),
+      }),
+    ).toBe(1); // the dropped row is not counted, but row-0's edit is lost
+  });
+
+  it('ignores rows that were not edited', () => {
+    expect(
+      countUnappliedEditedDuplicates({
+        rows,
+        editedRowKeys: new Set(),
+        appliedRowKeys: new Set(),
+      }),
+    ).toBe(0);
   });
 });

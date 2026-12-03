@@ -61,18 +61,22 @@ import type {
 } from '@actual-app/core/types/models';
 import type { RuleEntity } from '@actual-app/core/types/models/rule';
 
+import { addNotification } from '#notifications/notificationsSlice';
 import { aqlQuery } from '#queries/aqlQuery';
 import { useDispatch } from '#redux';
 import { setNewTransactions } from '#transactions/transactionsSlice';
 
 import {
+  countUnappliedEditedDuplicates,
   findImportedTransactions,
   matchRowsToTransactions,
 } from './already-imported';
+import type { ImportedTransactions } from './already-imported';
 import {
   buildApplyPayload,
   buildPreviewPayload,
   buildUpdatePayload,
+  duplicateBypassAllowed,
 } from './build-payload';
 import type { ReviewPayeeRef } from './build-payload';
 import { findMismatch, readIdentityMap, recordAccounts } from './ofx-identity';
@@ -813,6 +817,20 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
   >(new Map());
 
   /**
+   * The budget's transactions keyed by account and FITID, as the lookup
+   * found them.
+   *
+   * The ordinary matches are computed when the file is parsed, before the
+   * user has edited anything. A duplicated FITID is the exception: which of
+   * its rows may update the transaction depends on which one the user
+   * edited, so `apply` recomputes that match with its live edits. It needs
+   * the lookup's answer for that. The answer is taken from the lookup when
+   * the file is parsed (or the review resumed) and reset on a re-parse; it
+   * is not refreshed while the review is open.
+   */
+  const importedRef = useRef<ImportedTransactions>(new Map());
+
+  /**
    * The matched rows, as the preview reported them.
    *
    * A ref, because the rule effects are refreshed on their own schedule
@@ -925,6 +943,7 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
         accountId,
         importedIds,
       });
+      importedRef.current = alreadyImported;
 
       const matched = new Map<string, string>(
         matchRowsToTransactions(rows, alreadyImported),
@@ -1442,6 +1461,7 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
       // previous parse belong to rows that no longer exist.
       editedRowKeys.current = new Set();
       setMatchedTransactionIds(new Map());
+      importedRef.current = new Map();
       vendorChoices.current = new Map();
       undoStack.current = [];
       // A re-parse also forgets the file's identities: a parse that fails
@@ -1687,9 +1707,12 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
    * desktop UI sends when a split is edited.
    */
   const reconcileSplits = useCallback(
-    async (rows: readonly PreviewRow[]) => {
+    async (
+      rows: readonly PreviewRow[],
+      matched: ReadonlyMap<string, string>,
+    ) => {
       const parentIds = rows
-        .map(row => matchedTransactionIds.get(rowKey(row)))
+        .map(row => matched.get(rowKey(row)))
         .filter((id): id is string => !!id);
 
       if (parentIds.length === 0) return;
@@ -1717,7 +1740,7 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
       const liveCategoryIds = new Set(categories.map(c => c.id));
 
       for (const row of rows) {
-        const parentId = matchedTransactionIds.get(rowKey(row));
+        const parentId = matched.get(rowKey(row));
         if (!parentId) continue;
         const parent = transactions.find(
           transaction => transaction.id === parentId,
@@ -1772,7 +1795,7 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
       });
       return true;
     },
-    [categories, matchedTransactionIds],
+    [categories],
   );
 
   /**
@@ -2270,6 +2293,30 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
     // and import the rows twice. Failure and no-change paths release it so
     // the user can retry.
     let latched = false;
+    // What the duplicated-FITID rows cost the user, computed while the
+    // payload is built and surfaced only if the apply succeeds.
+    //
+    // A successful, changing apply navigates away from the review page, so
+    // a message held in hook state would never be seen. It goes out as an
+    // app notification instead, which survives the navigation.
+    let unappliedDuplicates = 0;
+    const warnAboutDuplicates = () => {
+      if (unappliedDuplicates === 0) return;
+      const message =
+        unappliedDuplicates === 1
+          ? t(
+              'One edited row shares a transaction id with another row and was not applied',
+            )
+          : t(
+              '{{amount}} edited rows share a transaction id with another row and were not applied',
+              { amount: unappliedDuplicates },
+            );
+      dispatch(
+        addNotification({
+          notification: { type: 'warning', message },
+        }),
+      );
+    };
 
     try {
       // An edit, an undo or a rule write can kick off a fire-and-forget
@@ -2290,6 +2337,45 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
         payees.map(payee => normalizePayeeName(payee.name)),
       );
 
+      // The gate's answer is needed twice below — to decide which duplicate
+      // row is eligible, and to decide which split rows may be reconciled.
+      // Compute it once so both places apply the SAME predicate.
+      const evaluations = new Map<string, ReturnType<typeof evaluateRow>>();
+      const eligibleRowKeys = new Set<string>();
+      for (const row of liveState.rows) {
+        const evaluation = evaluateRow(row, liveState.trustLevel, {
+          livePayeeNames,
+        });
+        evaluations.set(rowKey(row), evaluation);
+        if (duplicateBypassAllowed(row, evaluation, liveState.trustLevel)) {
+          eligibleRowKeys.add(rowKey(row));
+        }
+      }
+
+      // Which duplicate-FITID row may update the existing transaction? That
+      // depends on the edits the user made WHILE the review was open, so it
+      // cannot be decided at parse time. Recompute it here with the live
+      // edits and gate answers, then add it to the matches the lookup
+      // already found (which still owns every row with a unique FITID and
+      // the preview's FITID-less matches).
+      //
+      // A dropped or otherwise held edited row cannot claim the match, so a
+      // later eligible edited row can still be applied. Every other row
+      // with that FITID stays unmatched: it keeps the ordinary import path
+      // and the warning below says its edit was lost.
+      const duplicateMatches = matchRowsToTransactions(
+        liveState.rows,
+        importedRef.current,
+        {
+          editedRowKeys: editedRowKeys.current,
+          eligibleRowKeys,
+        },
+      );
+      const effectiveMatched = new Map([
+        ...matchedTransactionIds,
+        ...duplicateMatches,
+      ]);
+
       // A row the user SPLIT and that is already in the budget is
       // reconciled: the legs are rewritten, the parent is updated, and the
       // row is not sent to the import at all.
@@ -2302,14 +2388,17 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
       // sends the difference.
       const splitRows = liveState.rows.filter(row => {
         if (!isSplitRow(row.edits)) return false;
-        // A row that is thrown away, or that the gate holds back, does
-        // not land at all, so it cannot lose a split.
-        if (row.decision === 'drop') return false;
-        const evaluation = evaluateRow(row, liveState.trustLevel, {
-          livePayeeNames,
-        });
-        if (!evaluation.willImport) return false;
-        return matchedTransactionIds.has(rowKey(row));
+        const evaluation = evaluations.get(rowKey(row));
+        if (!evaluation) return false;
+        // The chosen duplicate row is allowed past the `duplicate` gate
+        // ONLY through the same narrow predicate the update path uses. A
+        // split is written straight to the budget by reconciliation, so a
+        // broader check here could write a row the update path refused.
+        const duplicateAllowed =
+          duplicateMatches.has(rowKey(row)) &&
+          duplicateBypassAllowed(row, evaluation, liveState.trustLevel);
+        if (!evaluation.willImport && !duplicateAllowed) return false;
+        return effectiveMatched.has(rowKey(row));
       });
 
       // ---- Phase 1: build -------------------------------------------
@@ -2327,10 +2416,11 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
       // for, so there is one payload.
       const { updates } = buildUpdatePayload(liveState, {
         accountId,
-        matchedTransactionIds,
+        matchedTransactionIds: effectiveMatched,
         payees: payeeRefs(payees),
         categories: categories.map(c => ({ id: c.id })),
         editedRowKeys: editedRowKeys.current,
+        allowDuplicateEditRowKeys: new Set(duplicateMatches.keys()),
       });
 
       // The rows that are about to be updated are excluded from the
@@ -2344,6 +2434,16 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
       for (const row of splitRows) {
         updatedRowKeys.add(rowKey(row));
       }
+
+      // The edited duplicate rows whose edits were actually written: the
+      // direct updates above and the split reconciliations. Everything else
+      // with a repeated FITID went to the import, where its edits are lost.
+      const appliedRowKeys = new Set(updatedRowKeys);
+      unappliedDuplicates = countUnappliedEditedDuplicates({
+        rows: liveState.rows,
+        editedRowKeys: editedRowKeys.current,
+        appliedRowKeys,
+      });
 
       const payload = buildApplyPayload(liveState, {
         accountId,
@@ -2364,7 +2464,8 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
       if (splitRows.length > 0) {
         // Whether anything was written is what the review reports, so the
         // reconciliation says so rather than the review assuming it.
-        didChange = (await reconcileSplits(splitRows)) || didChange;
+        didChange =
+          (await reconcileSplits(splitRows, effectiveMatched)) || didChange;
       }
 
       // A payee the user named that no existing payee matches has to be
@@ -2418,6 +2519,7 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
         if (didChange) {
           writeVendorMap(liveState);
           writeIdentityMap();
+          warnAboutDuplicates();
           // The work is in the budget now, so there is nothing left to
           // pick up later.
           clearFromStore();
@@ -2562,6 +2664,7 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
       // decisions that produced the entries.
       writeVendorMap(liveState);
       writeIdentityMap();
+      warnAboutDuplicates();
       onImported?.(true);
       return true;
     }
