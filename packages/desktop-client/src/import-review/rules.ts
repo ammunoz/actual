@@ -9,6 +9,20 @@ import type {
   RuleEntity,
 } from '@actual-app/core/types/models/rule';
 
+import type { VendorPattern } from './vendor-pattern';
+import { deriveVendorPattern } from './vendor-pattern';
+
+/**
+ * A condition on the file's raw vendor string.
+ *
+ * `deriveVendorPattern` emits `is` or `contains`; `matches` is accepted too
+ * because a rule the budget already has may use it and the helpers below
+ * must be able to reason about it without crashing.
+ */
+export type VendorRulePattern =
+  | VendorPattern
+  | { op: 'matches'; value: string };
+
 /**
  * The rules the review creates.
  *
@@ -71,16 +85,19 @@ export type PayeeTarget =
  *
  * The condition is on the file's RAW vendor string, not on the payee:
  * the vendor string is what the file carries, and it is what the rule
- * will see on every future import of that vendor.
+ * will see on every future import of that vendor. The pattern decides
+ * whether that condition is an exact `is` or a broader `contains`.
  */
 export function vendorToPayeeRule(
-  vendorRaw: string,
+  pattern: VendorRulePattern,
   target: PayeeTarget,
 ): ReviewRule {
   return {
     stage: 'pre',
     conditionsOp: 'and',
-    conditions: [{ op: 'is', field: 'imported_payee', value: vendorRaw }],
+    conditions: [
+      { op: pattern.op, field: 'imported_payee', value: pattern.value },
+    ],
     actions: [
       target.kind === 'id'
         ? { op: 'set', field: 'payee', value: target.id }
@@ -278,6 +295,173 @@ export function ruleToWrite(
 }
 
 /**
+ * The conditions of a rule other than its `imported_payee` condition.
+ *
+ * These are the conditions that make a vendor rule a transfer rule (the
+ * source account) or narrow it further. They are compared in order, just
+ * as `sameConditions` compares them: an extra condition, or a reordered
+ * one, means the rules are not the same rule.
+ */
+function otherConditions(
+  rule: Pick<NewRuleEntity, 'conditions' | 'conditionsOp'>,
+): Pick<NewRuleEntity, 'conditions' | 'conditionsOp'> {
+  return {
+    conditionsOp: rule.conditionsOp,
+    conditions: rule.conditions.filter(
+      condition => condition.field !== 'imported_payee',
+    ),
+  };
+}
+
+/** Whether two rules do the same thing, by action field and value. */
+function sameActions(
+  a: Pick<NewRuleEntity, 'actions'>,
+  b: Pick<NewRuleEntity, 'actions'>,
+): boolean {
+  if (a.actions.length !== b.actions.length) return false;
+  return a.actions.every((action, index) => {
+    const other = b.actions[index];
+    if (other === undefined || action.op !== other.op) return false;
+    if (!sameValue(action.value, other.value)) return false;
+    if ('field' in action) {
+      return 'field' in other && action.field === other.field;
+    }
+    return !('field' in other);
+  });
+}
+
+/**
+ * Whether an existing `is <value>` condition could be widened to a pattern.
+ *
+ * A `contains` pattern replaces an exact match only when the existing
+ * value actually contains the pattern's stable core. Different text is a
+ * different rule, and `matches` is a regex we do not try to interpret.
+ */
+function canWidenIsTo(value: unknown, pattern: VendorRulePattern): boolean {
+  if (typeof value !== 'string') return false;
+  const existing = value.toLowerCase();
+  const wanted = pattern.value.toLowerCase();
+  switch (pattern.op) {
+    case 'is':
+      return existing === wanted;
+    case 'contains':
+      return existing.includes(wanted);
+    case 'matches':
+      return false;
+    default:
+      return false;
+  }
+}
+
+/**
+ * Existing rules a proposed vendor rule could WIDEN rather than duplicate.
+ *
+ * The proposed rule says `contains <stable core>` (or `is <raw>`); an
+ * existing rule says `is <full raw>`. When the two otherwise agree — same
+ * account/other conditions, same action — the old rule is stale, not a
+ * separate rule: it matches only one transaction where the new pattern
+ * matches every transaction from that vendor. The caller offers to widen
+ * the old rule in place, keeping its id and its place in the rule list.
+ *
+ * A rule with no `imported_payee` condition, more than one, or one that is
+ * not `is` is not a widening candidate: it says something different, and
+ * changing its condition would change what it matches in ways the review
+ * cannot promise.
+ */
+export function coveredByPattern(
+  rules: readonly RuleEntity[],
+  rule: Pick<NewRuleEntity, 'conditions' | 'conditionsOp' | 'actions'>,
+  pattern: VendorRulePattern,
+): RuleEntity[] {
+  return rules.filter(candidate => {
+    const vendorConditions = candidate.conditions.filter(
+      condition => condition.field === 'imported_payee',
+    );
+    if (vendorConditions.length !== 1) return false;
+    const [vendorCondition] = vendorConditions;
+    if (vendorCondition?.op !== 'is') return false;
+    if (!canWidenIsTo(vendorCondition.value, pattern)) return false;
+    return (
+      sameConditions(otherConditions(candidate), otherConditions(rule)) &&
+      sameActions(candidate, rule)
+    );
+  });
+}
+
+/**
+ * The existing rule with its `is <raw>` condition widened to a pattern.
+ *
+ * Only the condition changes: the id, the stage, the other conditions and
+ * every action are kept, so the widened rule is the SAME rule in upstream's
+ * eyes. It is written with `rule-update`, not `rule-add`.
+ *
+ * The pattern is a `VendorPattern` (`is` or `contains`) — never `matches`:
+ * widening to a regex would change what the rule matches in ways the
+ * review cannot promise.
+ */
+export function widenRule(
+  existing: RuleEntity,
+  pattern: VendorPattern,
+): RuleEntity {
+  return {
+    ...existing,
+    conditions: existing.conditions.map(condition =>
+      condition.field === 'imported_payee'
+        ? { ...condition, op: pattern.op, value: pattern.value }
+        : condition,
+    ),
+  };
+}
+
+/**
+ * Whether a rule already covers the row's raw vendor string.
+ *
+ * Compared case-insensitively, because upstream lowercases both sides of
+ * a string condition: `is` must be equal and `contains` must be a
+ * substring. `matches` is skipped — interpreting a user's regex here
+ * would be guessing. The rest of the rule (other conditions, action) must
+ * be identical, or the existing rule covers a different thing even if its
+ * vendor condition happens to match.
+ */
+export function existingRuleCovers(
+  rules: readonly RuleEntity[],
+  rule: Pick<NewRuleEntity, 'conditions' | 'conditionsOp' | 'actions'>,
+): boolean {
+  const vendorConditions = rule.conditions.filter(
+    condition => condition.field === 'imported_payee',
+  );
+  if (vendorConditions.length !== 1) return false;
+  const [vendorCondition] = vendorConditions;
+  if (!vendorCondition || typeof vendorCondition.value !== 'string') {
+    return false;
+  }
+  const raw = vendorCondition.value.toLowerCase();
+
+  return rules.some(candidate => {
+    const candidateVendor = candidate.conditions.filter(
+      condition => condition.field === 'imported_payee',
+    );
+    if (candidateVendor.length !== 1) return false;
+    const [existing] = candidateVendor;
+    if (!existing || typeof existing.value !== 'string') return false;
+
+    const value = existing.value.toLowerCase();
+    const matches =
+      existing.op === 'is'
+        ? value === raw
+        : existing.op === 'contains'
+          ? raw.includes(value)
+          : false;
+    if (!matches) return false;
+
+    return (
+      sameConditions(otherConditions(candidate), otherConditions(rule)) &&
+      sameActions(candidate, rule)
+    );
+  });
+}
+
+/**
  * The payee the row would be imported with.
  *
  * The precedence is the payload builder's, so the rule says the same
@@ -349,6 +533,7 @@ export function rowPayeeTarget(
 export function transferRule(
   row: PreviewRow,
   transferPayeeId: string,
+  pattern: VendorRulePattern,
 ): ReviewRule {
   return {
     stage: 'pre',
@@ -356,9 +541,9 @@ export function transferRule(
     conditions: [
       { op: 'is', field: 'account', value: row.accountId, type: 'id' },
       {
-        op: 'is',
+        op: pattern.op,
         field: 'imported_payee',
-        value: row.payeeRaw,
+        value: pattern.value,
         type: 'string',
       },
     ],
@@ -395,19 +580,23 @@ export function rulesForRow(
 ): RowRules {
   const out: RowRules = {};
 
+  // One pattern for the row, shared by the vendor and transfer rules: both
+  // match the same raw vendor string, so both say the same thing about it.
+  const pattern = deriveVendorPattern(row.payeeRaw);
+
   const transferAccountId = effectiveTransferAccountId(row);
   if (transferAccountId && row.payeeRaw.trim() !== '') {
     const transferPayee = payees.find(
       payee => payee.transferAcct === transferAccountId,
     );
     if (transferPayee) {
-      out.toTransfer = transferRule(row, transferPayee.id);
+      out.toTransfer = transferRule(row, transferPayee.id, pattern);
     }
   }
 
   const target = rowPayeeTarget(row, payees);
   if (target && row.payeeRaw.trim() !== '') {
-    out.vendorToPayee = vendorToPayeeRule(row.payeeRaw, target);
+    out.vendorToPayee = vendorToPayeeRule(pattern, target);
   }
 
   // The category the row would be imported with: the user's pick. The

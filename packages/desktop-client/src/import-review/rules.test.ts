@@ -15,6 +15,8 @@ import type { RuleEntity } from '@actual-app/core/types/models/rule';
 
 import {
   alreadySets,
+  coveredByPattern,
+  existingRuleCovers,
   newRuleSeed,
   payeeToCategoryRule,
   rowPayeeTarget,
@@ -23,7 +25,16 @@ import {
   sameConditions,
   transferRule,
   vendorToPayeeRule,
+  widenRule,
 } from './rules';
+import type { VendorRulePattern } from './rules';
+import type { VendorPattern } from './vendor-pattern';
+import { deriveVendorPattern } from './vendor-pattern';
+
+/** An exact pattern, for the cases where no variable metadata is involved. */
+function isPattern(value: string): VendorRulePattern {
+  return { op: 'is', value };
+}
 
 const PAYEES: readonly ReviewPayee[] = [
   { id: 'p-coffee', name: 'Demo Coffee Shop' },
@@ -89,7 +100,7 @@ describe('the blank rule', () => {
 
 describe('the vendor rule', () => {
   it('matches the raw vendor string, exactly', () => {
-    const rule = vendorToPayeeRule('Demo Coffee', {
+    const rule = vendorToPayeeRule(isPattern('Demo Coffee'), {
       kind: 'id',
       id: 'p-coffee',
     });
@@ -105,7 +116,7 @@ describe('the vendor rule', () => {
   it('names a payee the budget does not have yet', () => {
     // There is no id for a payee that does not exist, so the rule names
     // it and upstream creates it the first time the rule fires.
-    const rule = vendorToPayeeRule('Demo Coffee', {
+    const rule = vendorToPayeeRule(isPattern('Demo Coffee'), {
       kind: 'name',
       name: 'Demo Coffee',
     });
@@ -116,7 +127,42 @@ describe('the vendor rule', () => {
   });
 
   it('runs before the transaction is posted', () => {
-    expect(vendorToPayeeRule('X', { kind: 'id', id: 'p' }).stage).toBe('pre');
+    expect(
+      vendorToPayeeRule(isPattern('X'), { kind: 'id', id: 'p' }).stage,
+    ).toBe('pre');
+  });
+
+  it('uses the derived contains pattern for a vendor with a variable id', () => {
+    const pattern = deriveVendorPattern('AMZN Marketplace 7F3K2QX9A');
+    expect(pattern).toEqual({ op: 'contains', value: 'AMZN Marketplace' });
+
+    const rule = vendorToPayeeRule(pattern, { kind: 'id', id: 'p-coffee' });
+    expect(rule.conditions).toEqual([
+      { op: 'contains', field: 'imported_payee', value: 'AMZN Marketplace' },
+    ]);
+  });
+
+  it('does not treat different operators as the same conditions', () => {
+    // `sameConditions` is deliberately strict: widening an existing rule
+    // is a separate, explicit step, not an implicit amendment here.
+    expect(
+      sameConditions(
+        {
+          conditionsOp: 'and',
+          conditions: vendorToPayeeRule(isPattern('AMZN Marketplace'), {
+            kind: 'id',
+            id: 'p',
+          }).conditions,
+        },
+        {
+          conditionsOp: 'and',
+          conditions: vendorToPayeeRule(
+            { op: 'contains', value: 'AMZN Marketplace' },
+            { kind: 'id', id: 'p' },
+          ).conditions,
+        },
+      ),
+    ).toBe(false);
   });
 });
 
@@ -139,12 +185,12 @@ describe('same conditions', () => {
       sameConditions(
         {
           conditionsOp: 'and',
-          conditions: vendorToPayeeRule('A', { kind: 'id', id: 'p' })
+          conditions: vendorToPayeeRule(isPattern('A'), { kind: 'id', id: 'p' })
             .conditions,
         },
         {
           conditionsOp: 'and',
-          conditions: vendorToPayeeRule('A', { kind: 'id', id: 'q' })
+          conditions: vendorToPayeeRule(isPattern('A'), { kind: 'id', id: 'q' })
             .conditions,
         },
       ),
@@ -156,12 +202,12 @@ describe('same conditions', () => {
       sameConditions(
         {
           conditionsOp: 'and',
-          conditions: vendorToPayeeRule('A', { kind: 'id', id: 'p' })
+          conditions: vendorToPayeeRule(isPattern('A'), { kind: 'id', id: 'p' })
             .conditions,
         },
         {
           conditionsOp: 'and',
-          conditions: vendorToPayeeRule('B', { kind: 'id', id: 'p' })
+          conditions: vendorToPayeeRule(isPattern('B'), { kind: 'id', id: 'p' })
             .conditions,
         },
       ),
@@ -210,7 +256,10 @@ describe('same conditions', () => {
 
 describe('the action a rule already has', () => {
   it('is found', () => {
-    const rule = vendorToPayeeRule('A', { kind: 'id', id: 'p-coffee' });
+    const rule = vendorToPayeeRule(isPattern('A'), {
+      kind: 'id',
+      id: 'p-coffee',
+    });
 
     expect(alreadySets(rule, 'payee', 'p-coffee')).toBe(true);
     expect(alreadySets(rule, 'payee', 'p-other')).toBe(false);
@@ -222,7 +271,7 @@ describe('the rule to write', () => {
   it('adds a rule when there is none', () => {
     const { method, rule } = ruleToWrite(
       [],
-      vendorToPayeeRule('A', { kind: 'id', id: 'p' }),
+      vendorToPayeeRule(isPattern('A'), { kind: 'id', id: 'p' }),
     );
 
     expect(method).toBe('rule-add');
@@ -243,7 +292,7 @@ describe('the rule to write', () => {
 
     const { method, rule } = ruleToWrite(
       [existing],
-      vendorToPayeeRule('A', { kind: 'id', id: 'p-new' }),
+      vendorToPayeeRule(isPattern('A'), { kind: 'id', id: 'p-new' }),
     );
 
     expect(method).toBe('rule-update');
@@ -275,7 +324,7 @@ describe('the rule to write', () => {
 
     const { method } = ruleToWrite(
       [existing],
-      vendorToPayeeRule('A', { kind: 'id', id: 'p-coffee' }),
+      vendorToPayeeRule(isPattern('A'), { kind: 'id', id: 'p-coffee' }),
     );
 
     expect(method).toBe('rule-update');
@@ -295,7 +344,7 @@ describe('the rule to write', () => {
 
     const { rule } = ruleToWrite(
       [existing],
-      vendorToPayeeRule('A', { kind: 'id', id: 'p-new' }),
+      vendorToPayeeRule(isPattern('A'), { kind: 'id', id: 'p-new' }),
     );
 
     expect((rule as RuleEntity).actions).toEqual([
@@ -317,11 +366,40 @@ describe('the rule to write', () => {
 
     const { method, rule } = ruleToWrite(
       [existing],
-      vendorToPayeeRule('A', { kind: 'id', id: 'p-coffee' }),
+      vendorToPayeeRule(isPattern('A'), { kind: 'id', id: 'p-coffee' }),
     );
 
     expect(method).toBe('none');
     expect(rule).toEqual(existing);
+  });
+
+  it('adds a rule when the existing one matches the raw string exactly', () => {
+    // An `is <raw>` rule and a `contains <stable core>` rule are different
+    // conditions. `ruleToWrite` must not quietly treat them as the same:
+    // widening is a separate, explicit step (`coveredByPattern`/`widenRule`).
+    const existing: RuleEntity = {
+      id: 'rule-1',
+      stage: 'pre',
+      conditionsOp: 'and',
+      conditions: [
+        { op: 'is', field: 'imported_payee', value: 'AMZN Marketplace 7F3K2' },
+      ],
+      actions: [{ op: 'set', field: 'payee', value: 'p-coffee' }],
+    };
+    const before = Object.freeze(structuredClone(existing));
+    const containsPattern = deriveVendorPattern('AMZN Marketplace 7F3K2');
+
+    const { method, rule } = ruleToWrite(
+      [existing],
+      vendorToPayeeRule(containsPattern, { kind: 'id', id: 'p-coffee' }),
+    );
+
+    expect(method).toBe('rule-add');
+    expect(rule).toEqual(
+      vendorToPayeeRule(containsPattern, { kind: 'id', id: 'p-coffee' }),
+    );
+    // The existing rule was not amended in place.
+    expect(existing).toEqual(before);
   });
 });
 
@@ -376,7 +454,11 @@ describe('the transfer rule', () => {
   }
 
   it('is scoped to the source account and sets the hidden transfer payee', () => {
-    const rule = transferRule(transferRow(), 'p-transfer-savings');
+    const rule = transferRule(
+      transferRow(),
+      'p-transfer-savings',
+      isPattern('Demo Coffee Shop Downtown'),
+    );
 
     expect(rule).toEqual({
       stage: 'pre',
@@ -396,6 +478,24 @@ describe('the transfer rule', () => {
     });
   });
 
+  it('uses the pattern for the vendor condition, after the account condition', () => {
+    const rule = transferRule(
+      transferRow(),
+      'p-transfer-savings',
+      deriveVendorPattern('TRANSFER TO SAV 12345 REF 9F3A'),
+    );
+
+    expect(rule.conditions).toEqual([
+      { op: 'is', field: 'account', value: 'a-1', type: 'id' },
+      {
+        op: 'contains',
+        field: 'imported_payee',
+        value: 'TRANSFER TO SAV',
+        type: 'string',
+      },
+    ]);
+  });
+
   it('is offered for a transfer row whose target has a transfer payee', () => {
     const offered = rulesForRow(transferRow(), TRANSFER_PAYEES, CATEGORIES);
 
@@ -410,7 +510,11 @@ describe('the transfer rule', () => {
   });
 
   it('uses a canonical condition order so reordering cannot create a tie', () => {
-    const rule = transferRule(transferRow(), 'p-transfer-savings');
+    const rule = transferRule(
+      transferRow(),
+      'p-transfer-savings',
+      isPattern('Demo Coffee Shop Downtown'),
+    );
     const existing = { ...rule, id: 'rule-1' };
 
     // A rule with the SAME conditions in the same order is found and
@@ -420,13 +524,17 @@ describe('the transfer rule', () => {
 
   it('never collides with a one-condition vendor rule', () => {
     const vendor = {
-      ...vendorToPayeeRule('Demo Coffee Shop Downtown', {
+      ...vendorToPayeeRule(isPattern('Demo Coffee Shop Downtown'), {
         kind: 'id' as const,
         id: 'p-coffee',
       }),
       id: 'rule-vendor',
     };
-    const transfer = transferRule(transferRow(), 'p-transfer-savings');
+    const transfer = transferRule(
+      transferRow(),
+      'p-transfer-savings',
+      isPattern('Demo Coffee Shop Downtown'),
+    );
 
     expect(ruleToWrite([vendor], transfer).method).toBe('rule-add');
   });
@@ -490,5 +598,186 @@ describe('the rules a row can offer', () => {
 
     expect(rules.vendorToPayee).toBeDefined();
     expect(rules.payeeToCategory).toBeUndefined();
+  });
+});
+
+describe('widening an existing rule', () => {
+  const pattern: VendorPattern = {
+    op: 'contains',
+    value: 'AMZN Marketplace',
+  };
+  const proposed = vendorToPayeeRule(pattern, {
+    kind: 'id',
+    id: 'p-coffee',
+  });
+
+  function existing(overrides: Partial<RuleEntity> = {}): RuleEntity {
+    return {
+      id: 'rule-1',
+      stage: 'pre',
+      conditionsOp: 'and',
+      conditions: [
+        { op: 'is', field: 'imported_payee', value: 'AMZN Marketplace 7F3K2' },
+      ],
+      actions: [{ op: 'set', field: 'payee', value: 'p-coffee' }],
+      ...overrides,
+    };
+  }
+
+  it('finds an exact rule whose value contains the stable prefix', () => {
+    expect(coveredByPattern([existing()], proposed, pattern)).toEqual([
+      existing(),
+    ]);
+  });
+
+  it('does not offer to widen a rule with a different action', () => {
+    const other = existing({
+      actions: [{ op: 'set', field: 'payee', value: 'p-other' }],
+    });
+    expect(coveredByPattern([other], proposed, pattern)).toEqual([]);
+  });
+
+  it('does not offer to widen a rule with an extra condition', () => {
+    const other = existing({
+      conditions: [
+        { op: 'is', field: 'account', value: 'a-1', type: 'id' },
+        { op: 'is', field: 'imported_payee', value: 'AMZN Marketplace 7F3K2' },
+      ],
+    });
+    expect(coveredByPattern([other], proposed, pattern)).toEqual([]);
+  });
+
+  it('does not offer to widen a rule that is not an exact match', () => {
+    const alreadyWide = existing({
+      conditions: [
+        { op: 'contains', field: 'imported_payee', value: 'AMZN Marketplace' },
+      ],
+    });
+    expect(coveredByPattern([alreadyWide], proposed, pattern)).toEqual([]);
+  });
+
+  it('keeps the id, stage, other conditions and actions when widening', () => {
+    const transferPattern: VendorPattern = {
+      op: 'contains',
+      value: 'TRANSFER TO SAV',
+    };
+    const transfer: RuleEntity = {
+      id: 'rule-transfer',
+      stage: 'post',
+      conditionsOp: 'and',
+      conditions: [
+        { op: 'is', field: 'account', value: 'a-1', type: 'id' },
+        {
+          op: 'is',
+          field: 'imported_payee',
+          value: 'TRANSFER TO SAV 12345',
+          type: 'string',
+        },
+      ],
+      actions: [
+        { op: 'set', field: 'payee', value: 'p-transfer-savings', type: 'id' },
+        { op: 'set', field: 'category', value: 'c-coffee' },
+      ],
+    };
+
+    expect(widenRule(transfer, transferPattern)).toEqual({
+      ...transfer,
+      conditions: [
+        { op: 'is', field: 'account', value: 'a-1', type: 'id' },
+        {
+          op: 'contains',
+          field: 'imported_payee',
+          value: 'TRANSFER TO SAV',
+          type: 'string',
+        },
+      ],
+    });
+  });
+
+  it('does not change the original rule', () => {
+    const original = existing();
+    widenRule(original, pattern);
+    expect(original.conditions[0]).toEqual({
+      op: 'is',
+      field: 'imported_payee',
+      value: 'AMZN Marketplace 7F3K2',
+    });
+  });
+});
+
+describe('whether a rule already covers the row', () => {
+  const offered = vendorToPayeeRule(isPattern('AMZN Marketplace 7F3K2'), {
+    kind: 'id',
+    id: 'p-coffee',
+  });
+
+  function covered(overrides: Partial<RuleEntity> = {}): RuleEntity {
+    return {
+      id: 'rule-1',
+      stage: 'pre',
+      conditionsOp: 'and',
+      conditions: [
+        { op: 'is', field: 'imported_payee', value: 'AMZN Marketplace 7F3K2' },
+      ],
+      actions: [{ op: 'set', field: 'payee', value: 'p-coffee' }],
+      ...overrides,
+    };
+  }
+
+  it('is true for the same value, case-insensitively', () => {
+    const rule = covered({
+      conditions: [
+        { op: 'is', field: 'imported_payee', value: 'amzn marketplace 7f3k2' },
+      ],
+    });
+    expect(existingRuleCovers([rule], offered)).toBe(true);
+  });
+
+  it('is true for a contains condition whose value is a substring', () => {
+    const rule = covered({
+      conditions: [
+        { op: 'contains', field: 'imported_payee', value: 'AMZN Marketplace' },
+      ],
+    });
+    expect(existingRuleCovers([rule], offered)).toBe(true);
+  });
+
+  it('is false for a contains condition whose value is not a substring', () => {
+    const rule = covered({
+      conditions: [
+        { op: 'contains', field: 'imported_payee', value: 'AMZN Outlet' },
+      ],
+    });
+    expect(existingRuleCovers([rule], offered)).toBe(false);
+  });
+
+  it('is false for a different action', () => {
+    const rule = covered({
+      actions: [{ op: 'set', field: 'payee', value: 'p-other' }],
+    });
+    expect(existingRuleCovers([rule], offered)).toBe(false);
+  });
+
+  it('is false for an extra condition', () => {
+    const rule = covered({
+      conditions: [
+        { op: 'is', field: 'account', value: 'a-1', type: 'id' },
+        { op: 'is', field: 'imported_payee', value: 'AMZN Marketplace 7F3K2' },
+      ],
+    });
+    expect(existingRuleCovers([rule], offered)).toBe(false);
+  });
+
+  it('does not try to interpret a matches condition', () => {
+    const rule = covered({
+      conditions: [
+        { op: 'matches', field: 'imported_payee', value: '^AMZN.*$' },
+      ],
+    });
+    expect(existingRuleCovers([rule], offered)).toBe(false);
+  });
+
+  it('is false when there is no such rule', () => {
+    expect(existingRuleCovers([], offered)).toBe(false);
   });
 });

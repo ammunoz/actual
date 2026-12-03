@@ -1,7 +1,15 @@
 import type { RuleEntity } from '@actual-app/core/types/models/rule';
+import type { TFunction } from 'i18next';
 import { describe, expect, it } from 'vitest';
 
 import { describeRule } from './rule-descriptions';
+
+// A minimal stand-in that interpolates the one placeholder the labels
+// use, so the expectations read like the words the user sees.
+const t = ((key: string, options?: { value?: string }) =>
+  options?.value === undefined
+    ? key
+    : key.replace('{{value}}', options.value)) as TFunction;
 
 const names = {
   payeeNames: new Map([
@@ -34,6 +42,7 @@ describe('describeRule', () => {
         actions: [{ op: 'set', field: 'payee', value: 'payee-1' }],
       }),
       names,
+      t,
     );
 
     expect(described).toEqual({
@@ -49,6 +58,7 @@ describe('describeRule', () => {
         actions: [{ op: 'set', field: 'category', value: 'category-1' }],
       }),
       names,
+      t,
     );
 
     expect(described).toEqual({
@@ -68,6 +78,7 @@ describe('describeRule', () => {
         actions: [{ op: 'set', field: 'payee_name', value: 'New Payee' }],
       }),
       names,
+      t,
     );
 
     expect(described?.to).toBe('New Payee');
@@ -85,6 +96,7 @@ describe('describeRule', () => {
         actions: [{ op: 'set', field: 'payee', value: 'payee-1' }],
       }),
       names,
+      t,
     );
 
     expect(described).toBeUndefined();
@@ -101,14 +113,15 @@ describe('describeRule', () => {
         actions: [{ op: 'prepend-notes', value: 'a note' }],
       }),
       names,
+      t,
     );
 
     expect(described).toBeUndefined();
   });
 
-  it('does not describe a condition that is not an exact match', () => {
-    // "contains X" is not "is X", and saying it as "X → Y" would claim an
-    // exact match the rule never made.
+  it('says a contains condition as "contains …", not an exact match', () => {
+    // Saying "BLUE BOTTLE → Kroger" would claim an exact match the rule
+    // never made; the operator belongs in the sentence.
     const described = describeRule(
       rule({
         conditions: [
@@ -117,9 +130,31 @@ describe('describeRule', () => {
         actions: [{ op: 'set', field: 'payee', value: 'payee-1' }],
       }),
       names,
+      t,
     );
 
-    expect(described).toBeUndefined();
+    expect(described).toEqual({
+      from: 'contains BLUE BOTTLE',
+      to: 'Kroger',
+    });
+  });
+
+  it('says a matches condition as "matches …"', () => {
+    const described = describeRule(
+      rule({
+        conditions: [
+          { op: 'matches', field: 'imported_payee', value: '^BLUE.*BOTTLE$' },
+        ],
+        actions: [{ op: 'set', field: 'payee', value: 'payee-1' }],
+      }),
+      names,
+      t,
+    );
+
+    expect(described).toEqual({
+      from: 'matches ^BLUE.*BOTTLE$',
+      to: 'Kroger',
+    });
   });
 
   it('shows a value it cannot resolve as it is', () => {
@@ -133,6 +168,7 @@ describe('describeRule', () => {
         actions: [{ op: 'set', field: 'payee', value: 'payee-gone' }],
       }),
       names,
+      t,
     );
 
     expect(described?.to).toBe('payee-gone');
