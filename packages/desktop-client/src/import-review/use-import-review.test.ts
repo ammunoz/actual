@@ -579,6 +579,249 @@ describe('useImportReview', () => {
     });
   });
 
+  it('updates an existing rule in place, keeping its id and refreshing effects', async () => {
+    // Widening is an explicit UPDATE, not a create: the rule already has
+    // an id and every field but its vendor condition must survive.
+    const existing: RuleEntity = {
+      id: 'rule-1',
+      stage: 'pre',
+      conditionsOp: 'and',
+      conditions: [
+        { op: 'is', field: 'imported_payee', value: 'Demo Vendor 12345' },
+      ],
+      actions: [{ op: 'set', field: 'payee', value: 'p-1' }],
+    };
+    const widened: RuleEntity = {
+      ...existing,
+      conditions: [
+        { op: 'contains', field: 'imported_payee', value: 'Demo Vendor' },
+      ],
+    };
+
+    const methods: string[] = [];
+    let written: unknown;
+    let rulesReads = 0;
+    sendMock.mockImplementation((async (name: string, args: unknown) => {
+      methods.push(name);
+      if (name === 'rule-update') {
+        written = args;
+        return args;
+      }
+      if (name === 'rules-get') {
+        rulesReads++;
+        // Read 1: the review opening. Read 2: the stale check, which must
+        // see the ORIGINAL rule. Read 3+: the refresh after the write.
+        return rulesReads > 2 ? [widened] : [existing];
+      }
+      if (name === 'payees-get') return PAYEES;
+      if (name === 'accounts-get') return ACCOUNTS;
+      if (name === 'get-categories') return CATEGORIES;
+      if (name === 'transactions-parse-file') return PARSED;
+      if (name === 'transactions-import') {
+        return {
+          updatedPreview: [],
+          added: [],
+          updated: [],
+          errors: [],
+          ruledTransactions: [
+            {
+              _previewKey: 'row-1',
+              _appliedRules: [{ id: 'rule-1', fields: ['payee'] }],
+              payee: 'p-1',
+              date: '2026-09-08',
+              amount: -1000,
+            },
+          ],
+        };
+      }
+      if (name === 'query') return { data: [], dependencies: [] };
+      throw new Error(`unexpected send: ${name}`);
+    }) as never);
+
+    const { result } = await renderReview();
+    methods.length = 0;
+
+    let outcome = 'failed';
+    await act(async () => {
+      outcome = await result.current.updateRule(widened, existing);
+    });
+
+    expect(outcome).toBe('created');
+    expect(methods).toContain('rule-update');
+    expect(methods).not.toContain('rule-add');
+    expect(written).toEqual(widened);
+    expect((written as RuleEntity).id).toBe('rule-1');
+    // The review checks the rule is still unchanged, writes, then re-reads
+    // the budget and asks the engine about the rows again, so the widened
+    // rule's effect shows up on the focused row.
+    expect(rulesReads).toBeGreaterThan(2);
+    // The rows are re-resolved, and that asks the engine about the rules
+    // again through the import preview — not through the initial `query`.
+    expect(
+      methods.filter(name => name === 'transactions-import').length,
+    ).toBeGreaterThan(0);
+    await waitFor(() => {
+      expect(result.current.ruleEffects.get('row-1')?.get('payee')).toEqual({
+        field: 'payee',
+        ruleId: 'rule-1',
+        value: 'p-1',
+      });
+    });
+  });
+
+  it('refuses a widen when the rule in the budget has changed', async () => {
+    // Another device (or upstream's editor) changed the rule while the
+    // review was open. Widening must not overwrite that change with a
+    // stale idea of what the rule said.
+    const original: RuleEntity = {
+      id: 'rule-1',
+      stage: 'pre',
+      conditionsOp: 'and',
+      conditions: [
+        { op: 'is', field: 'imported_payee', value: 'Demo Vendor 12345' },
+      ],
+      actions: [{ op: 'set', field: 'payee', value: 'p-1' }],
+    };
+    const changed: RuleEntity = {
+      ...original,
+      actions: [{ op: 'set', field: 'payee', value: 'p-2' }],
+    };
+    const widened: RuleEntity = {
+      ...original,
+      conditions: [
+        { op: 'contains', field: 'imported_payee', value: 'Demo Vendor' },
+      ],
+    };
+
+    const methods: string[] = [];
+    sendMock.mockImplementation((async (name: string, args: unknown) => {
+      methods.push(name);
+      if (name === 'rule-update') return args;
+      if (name === 'rules-get') return [changed];
+      if (name === 'payees-get') return PAYEES;
+      if (name === 'accounts-get') return ACCOUNTS;
+      if (name === 'get-categories') return CATEGORIES;
+      if (name === 'transactions-parse-file') return PARSED;
+      if (name === 'transactions-import') {
+        return { updatedPreview: [], added: [], updated: [], errors: [] };
+      }
+      if (name === 'query') return { data: [], dependencies: [] };
+      throw new Error(`unexpected send: ${name}`);
+    }) as never);
+
+    const { result } = await renderReview();
+    methods.length = 0;
+
+    let outcome = 'created';
+    await act(async () => {
+      outcome = await result.current.updateRule(widened, original);
+    });
+
+    expect(outcome).toBe('stale-rule');
+    expect(methods).not.toContain('rule-update');
+    expect(methods).not.toContain('rule-add');
+  });
+
+  it('refuses a widen when the rule in the budget changed stage', async () => {
+    // The stage is part of the rule's identity: a rule moved from `pre`
+    // to `post` is a different rule, even with the same condition/action.
+    const original: RuleEntity = {
+      id: 'rule-1',
+      stage: 'pre',
+      conditionsOp: 'and',
+      conditions: [
+        { op: 'is', field: 'imported_payee', value: 'Demo Vendor 12345' },
+      ],
+      actions: [{ op: 'set', field: 'payee', value: 'p-1' }],
+    };
+    const widened: RuleEntity = {
+      ...original,
+      conditions: [
+        { op: 'contains', field: 'imported_payee', value: 'Demo Vendor' },
+      ],
+    };
+
+    const methods: string[] = [];
+    sendMock.mockImplementation((async (name: string, args: unknown) => {
+      methods.push(name);
+      if (name === 'rule-update') return args;
+      if (name === 'rules-get') return [{ ...original, stage: 'post' }];
+      if (name === 'payees-get') return PAYEES;
+      if (name === 'accounts-get') return ACCOUNTS;
+      if (name === 'get-categories') return CATEGORIES;
+      if (name === 'transactions-parse-file') return PARSED;
+      if (name === 'transactions-import') {
+        return { updatedPreview: [], added: [], updated: [], errors: [] };
+      }
+      if (name === 'query') return { data: [], dependencies: [] };
+      throw new Error(`unexpected send: ${name}`);
+    }) as never);
+
+    const { result } = await renderReview();
+    methods.length = 0;
+
+    let outcome = 'created';
+    await act(async () => {
+      outcome = await result.current.updateRule(widened, original);
+    });
+
+    expect(outcome).toBe('stale-rule');
+    expect(methods).not.toContain('rule-update');
+  });
+
+  it('reports a failed read as a failure, not a stale rule', async () => {
+    // A rules-get error says nothing about whether the rule changed. The
+    // user must hear "could not be created", not "the rule changed".
+    const original: RuleEntity = {
+      id: 'rule-1',
+      stage: 'pre',
+      conditionsOp: 'and',
+      conditions: [
+        { op: 'is', field: 'imported_payee', value: 'Demo Vendor 12345' },
+      ],
+      actions: [{ op: 'set', field: 'payee', value: 'p-1' }],
+    };
+    const widened: RuleEntity = {
+      ...original,
+      conditions: [
+        { op: 'contains', field: 'imported_payee', value: 'Demo Vendor' },
+      ],
+    };
+
+    const methods: string[] = [];
+    let rulesReads = 0;
+    sendMock.mockImplementation((async (name: string, args: unknown) => {
+      methods.push(name);
+      if (name === 'rules-get') {
+        rulesReads++;
+        // Read 1 is the review opening. The stale check's read fails.
+        if (rulesReads > 1) throw new Error('the budget is gone');
+        return RULES;
+      }
+      if (name === 'rule-update') return args;
+      if (name === 'payees-get') return PAYEES;
+      if (name === 'accounts-get') return ACCOUNTS;
+      if (name === 'get-categories') return CATEGORIES;
+      if (name === 'transactions-parse-file') return PARSED;
+      if (name === 'transactions-import') {
+        return { updatedPreview: [], added: [], updated: [], errors: [] };
+      }
+      if (name === 'query') return { data: [], dependencies: [] };
+      throw new Error(`unexpected send: ${name}`);
+    }) as never);
+
+    const { result } = await renderReview();
+    methods.length = 0;
+
+    let outcome = 'created';
+    await act(async () => {
+      outcome = await result.current.updateRule(widened, original);
+    });
+
+    expect(outcome).toBe('failed');
+    expect(methods).not.toContain('rule-update');
+  });
+
   it('does not write a rule that already says the same thing', async () => {
     // A write that changes nothing still takes a step in the undo
     // history and still syncs. So there is no write at all, and the
