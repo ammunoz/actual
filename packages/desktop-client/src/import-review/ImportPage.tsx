@@ -107,7 +107,14 @@ import type { RuledField, RuleEffect } from './rule-effects';
 import { RuledCell, useClearedByRuleLabel } from './RuledCell';
 import { RulePicker } from './RulePicker';
 import type { RulePickerItem } from './RulePicker';
-import { newRuleSeed, rulesForRow } from './rules';
+import {
+  coveredByPattern,
+  existingRuleCovers,
+  newRuleSeed,
+  rulesForRow,
+  vendorPatternOf,
+  widenRule,
+} from './rules';
 import type { ReviewRule } from './rules';
 import { readSession } from './session';
 import type { ImportReviewSession } from './session';
@@ -121,6 +128,7 @@ import { TransferPane } from './TransferPane';
 import { OFX_IDENTITY_MAP_PREF } from './types';
 import { useCustomSyncedPref } from './use-custom-synced-pref';
 import { useImportReview } from './use-import-review';
+import type { CreateRuleOutcome } from './use-import-review';
 import { storageKey, useImportSession } from './use-import-session';
 import { useReviewAutosave } from './use-review-autosave';
 import { ZoneLabel, ZoneSubhead } from './ZoneLabel';
@@ -1527,6 +1535,55 @@ export function ImportPage({
     if (!focused) return [];
     const items: RulePickerItem[] = [];
 
+    /**
+     * Offer a rule the row could create, unless an existing rule already
+     * covers the row. When an existing rule says the same thing with an
+     * exact vendor condition that the proposed pattern would WIDEN, offer
+     * that widening as a separate, explicit action instead of adding a
+     * second rule that overlaps it.
+     */
+    const offer = (
+      id: string,
+      rule: ReviewRule,
+      description: string,
+      message: string,
+    ) => {
+      if (existingRuleCovers(review.rules, rule)) {
+        items.push({
+          kind: 'covered',
+          id: `covered-${id}`,
+          description: t('Already covered by an existing rule'),
+        });
+        return;
+      }
+      items.push({ kind: 'create', id, description, rule, message });
+
+      const pattern = vendorPatternOf(rule);
+      // Widening to a regex would change what the existing rule matches
+      // in ways the review cannot promise, so it is never offered.
+      if (!pattern || pattern.op === 'matches') return;
+      for (const existing of coveredByPattern(review.rules, rule, pattern)) {
+        const described = describeRule(
+          existing,
+          { payeeNames, categoryNames },
+          t,
+        );
+        const from = described
+          ? `${described.from} → ${described.to}`
+          : t('a rule in this budget');
+        items.push({
+          kind: 'widen',
+          id: `widen-${existing.id}-${id}`,
+          description: t('Widen existing rule: {{rule}} → contains {{value}}', {
+            rule: from,
+            value: pattern.value,
+          }),
+          rule: widenRule(existing, pattern),
+          originalRule: existing,
+        });
+      }
+    };
+
     for (const ruleId of focusedRuleIds) {
       const rule = review.rules.find(candidate => candidate.id === ruleId);
       // The rule is not in the budget's list — it was made on another
@@ -1566,39 +1623,34 @@ export function ImportPage({
       const targetName = review.accounts.find(
         account => account.id === transferAccountId,
       )?.name;
-      items.push({
-        kind: 'create',
-        id: 'new-transfer-rule',
-        description: targetName
+      offer(
+        'new-transfer-rule',
+        focusedRules.toTransfer,
+        targetName
           ? t('always transfer to {{account}} in this account', {
               account: targetName,
             })
           : t('always transfer this vendor in this account'),
-        rule: focusedRules.toTransfer,
-        message: transferRuleCreatedMessage,
-      });
+        transferRuleCreatedMessage,
+      );
     }
     if (focusedRules?.vendorToPayee) {
-      items.push({
-        kind: 'create',
-        id: 'new-vendor-to-payee',
-        description: t('always this payee for this vendor'),
-        rule: focusedRules.vendorToPayee,
-        message: t(
-          'Rule created. This vendor will always use this payee, from now on.',
-        ),
-      });
+      offer(
+        'new-vendor-to-payee',
+        focusedRules.vendorToPayee,
+        t('always this payee for this vendor'),
+        t('Rule created. This vendor will always use this payee, from now on.'),
+      );
     }
     if (focusedRules?.payeeToCategory) {
-      items.push({
-        kind: 'create',
-        id: 'new-payee-to-category',
-        description: t('always this category for this payee'),
-        rule: focusedRules.payeeToCategory,
-        message: t(
+      offer(
+        'new-payee-to-category',
+        focusedRules.payeeToCategory,
+        t('always this category for this payee'),
+        t(
           'Rule created. This payee will always use this category, from now on.',
         ),
-      });
+      );
     }
     // The escape hatch, on every focused row even when neither of the
     // row-derived rules can be offered. It is last so the picker opens on
@@ -1666,11 +1718,14 @@ export function ImportPage({
    * says exactly what it does, the details pane says so before the
    * click, and the notice says it again after.
    */
-  const createRule = async (rule: ReviewRule | undefined, message: string) => {
-    if (!rule || creatingRule) return;
+  const writeRule = async (
+    write: () => Promise<CreateRuleOutcome>,
+    message: string,
+  ) => {
+    if (creatingRule) return;
     setCreatingRule(true);
     try {
-      const outcome = await review.createRule(rule);
+      const outcome = await write();
       setNotice(
         outcome === 'created'
           ? message
@@ -1680,14 +1735,29 @@ export function ImportPage({
               )
             : outcome === 'unchanged'
               ? t('That rule already says this. Nothing was changed.')
-              : outcome === 'busy'
-                ? t('Another rule is being written. Nothing was changed.')
-                : t('The rule could not be created. Nothing was changed.'),
+              : outcome === 'stale-rule'
+                ? t(
+                    'The rule changed since the review started; nothing was updated.',
+                  )
+                : outcome === 'busy'
+                  ? t('Another rule is being written. Nothing was changed.')
+                  : t('The rule could not be created. Nothing was changed.'),
       );
     } finally {
       setCreatingRule(false);
     }
   };
+
+  const createRule = (rule: ReviewRule | undefined, message: string) => {
+    if (!rule) return;
+    return writeRule(() => review.createRule(rule), message);
+  };
+
+  const widenRuleInReview = (rule: RuleEntity, originalRule: RuleEntity) =>
+    writeRule(
+      () => review.updateRule(rule, originalRule),
+      t('Rule widened. This rule now covers more vendors.'),
+    );
 
   /**
    * What the user chose in the rule picker.
@@ -1699,7 +1769,7 @@ export function ImportPage({
     // The write is guarded in `createRule`, but closing the pane first
     // would leave the user with a closed pane and no word about why
     // nothing happened. Say it here, and leave the pane open.
-    if (item.kind === 'create' && creatingRule) {
+    if ((item.kind === 'create' || item.kind === 'widen') && creatingRule) {
       setNotice(t('Another rule is being written. Nothing was changed.'));
       return;
     }
@@ -1712,6 +1782,14 @@ export function ImportPage({
       void createRule(item.rule, item.message);
       return;
     }
+    if (item.kind === 'widen') {
+      // Picking this item IS the confirmation: the rule already exists,
+      // and only its vendor condition is being widened. The review keeps
+      // the id, every other condition and all the actions.
+      void widenRuleInReview(item.rule, item.originalRule);
+      return;
+    }
+    if (item.kind === 'covered') return;
     openRuleEditor(item.ruleId);
   };
 
@@ -3886,7 +3964,11 @@ export function ImportPage({
             {pane?.kind === 'help' ? <HelpOverlay /> : null}
 
             {pane?.kind === 'rules' ? (
-              <RulePicker items={pane.items} onPick={pickRuleItem} />
+              <RulePicker
+                items={pane.items}
+                onPick={pickRuleItem}
+                rawVendor={focused?.payeeRaw}
+              />
             ) : null}
           </View>
 

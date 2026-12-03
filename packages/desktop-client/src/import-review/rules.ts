@@ -107,6 +107,60 @@ export function vendorToPayeeRule(
 }
 
 /**
+ * A rule with its `imported_payee` condition replaced by a pattern.
+ *
+ * The picker lets the user edit the pattern a create item proposes: the
+ * raw vendor string decides the condition's text and operator, but the
+ * user may want a broader (or narrower) one. Only that one condition
+ * changes — the action and every other condition (the account on a
+ * transfer rule, say) are kept, so the rule still says the same thing
+ * about what it sets. Returns the rule unchanged when it has no vendor
+ * condition: a rule without one has nothing for the pattern to replace.
+ */
+export function withVendorPattern(
+  rule: ReviewRule,
+  pattern: VendorRulePattern,
+): ReviewRule {
+  if (
+    !rule.conditions.some(condition => condition.field === 'imported_payee')
+  ) {
+    return rule;
+  }
+  return {
+    ...rule,
+    conditions: rule.conditions.map(condition =>
+      condition.field === 'imported_payee'
+        ? { ...condition, op: pattern.op, value: pattern.value }
+        : condition,
+    ),
+  };
+}
+
+/**
+ * The `imported_payee` condition of a rule, as a pattern.
+ *
+ * The reverse of `withVendorPattern`, for the picker: it needs to show
+ * what the proposed rule currently says before the user edits it. Rules
+ * with no vendor condition, or with a non-string value, have no pattern.
+ */
+export function vendorPatternOf(
+  rule: Pick<NewRuleEntity, 'conditions'>,
+): VendorRulePattern | undefined {
+  const condition = rule.conditions.find(
+    candidate => candidate.field === 'imported_payee',
+  );
+  if (!condition || typeof condition.value !== 'string') return undefined;
+  if (
+    condition.op === 'is' ||
+    condition.op === 'contains' ||
+    condition.op === 'matches'
+  ) {
+    return { op: condition.op, value: condition.value };
+  }
+  return undefined;
+}
+
+/**
  * The rule that says: this payee is this category.
  *
  * The condition is on the PAYEE, not on the vendor string, so it
@@ -314,7 +368,7 @@ function otherConditions(
 }
 
 /** Whether two rules do the same thing, by action field and value. */
-function sameActions(
+export function sameActions(
   a: Pick<NewRuleEntity, 'actions'>,
   b: Pick<NewRuleEntity, 'actions'>,
 ): boolean {

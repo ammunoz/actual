@@ -28,6 +28,12 @@ export type TextFieldProps = {
   /** The test id of the input. */
   testId?: string;
   /**
+   * An accessible name for the input, when the visible label is not
+   * programmatically associated with it. Optional: panes with their own
+   * labelled markup keep using the visible label alone.
+   */
+  inputAriaLabel?: string;
+  /**
    * Commit even when the text is unchanged.
    *
    * Some fields want the commit as an ACTION, not just as a value: an
@@ -61,6 +67,7 @@ export function TextField({
   isValid,
   autoFocus = true,
   testId = 'import-review-editor-input',
+  inputAriaLabel,
   commitUnchanged = false,
   onCommit,
 }: TextFieldProps) {
@@ -136,6 +143,7 @@ export function TextField({
         value={text}
         autoFocus={autoFocus}
         data-testid={testId}
+        aria-label={inputAriaLabel}
         onChangeValue={value => {
           setText(value);
           // A fresh edit of the text makes a later Enter a fresh commit,
@@ -147,7 +155,9 @@ export function TextField({
         onUpdate={commit}
       />
       {refused && errorText ? (
-        <Text style={{ color: theme.errorText }}>{errorText}</Text>
+        <Text role="alert" style={{ color: theme.errorText }}>
+          {errorText}
+        </Text>
       ) : null}
     </View>
   );

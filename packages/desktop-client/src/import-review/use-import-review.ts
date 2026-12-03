@@ -83,7 +83,7 @@ import { findMismatch, readIdentityMap, recordAccounts } from './ofx-identity';
 import type { AccountMismatch } from './ofx-identity';
 import { ruleEffectsFor } from './rule-effects';
 import type { ReportedRow, RuleEffects } from './rule-effects';
-import { ruleToWrite } from './rules';
+import { ruleToWrite, sameActions, sameConditions } from './rules';
 import type { ReviewRule } from './rules';
 import {
   buildSession,
@@ -262,7 +262,13 @@ export type CreateRuleOutcome =
   | 'created-stale'
   | 'unchanged'
   | 'failed'
-  | 'busy';
+  | 'busy'
+  /**
+   * An UPDATE was asked for, but the rule in the budget no longer says
+   * what the review last saw. The write was refused rather than
+   * overwriting a change made elsewhere.
+   */
+  | 'stale-rule';
 
 /**
  * What upstream's rule handlers return.
@@ -389,6 +395,21 @@ export type ImportReviewState = {
    * learns on its own. Resolves to what came of it.
    */
   createRule: (rule: ReviewRule) => Promise<CreateRuleOutcome>;
+  /**
+   * Update an existing rule in place, keeping its id.
+   *
+   * The write and the refresh are the same as `createRule`'s; only the
+   * method is fixed to `rule-update` and the rule already carries its id.
+   * Used when the user explicitly asks the review to WIDEN a rule it
+   * found rather than make a new one. Resolves to what came of it.
+   */
+  updateRule: (
+    rule: RuleEntity,
+    original: Pick<
+      RuleEntity,
+      'stage' | 'conditionsOp' | 'conditions' | 'actions'
+    >,
+  ) => Promise<CreateRuleOutcome>;
   /**
    * Put the review aside, so it can be picked up later.
    *
@@ -2109,18 +2130,23 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
   }, [accounts, commitState, payees, resolveOptsFor, state, vendorMapRaw]);
 
   /**
-   * Create a rule, or amend the one that already says it.
+   * Write a rule and refresh the review's copy of the budget.
    *
-   * **This is the only way the review creates a rule.** Nothing in the
-   * review learns on its own: picking a payee changes that transaction
-   * and nothing else. A rule exists because the user asked for one.
+   * Both rule entry points share this: `createRule` chooses the method
+   * (and may find there is nothing to write), while `updateRule` already
+   * knows the rule and the method. The write, the re-read and the
+   * resumed-vs-fresh refresh are identical for the two — widening an
+   * existing rule changes the budget exactly as amending one does.
+   *
+   * **The review never learns on its own.** Picking a payee changes that
+   * transaction and nothing else. A rule exists because the user asked
+   * for one.
    *
    * The rule is written with upstream's own handlers — `rule-add` for a
-   * new one, `rule-update` when one with the same conditions already
-   * exists. The second case matters: two rules with the same conditions
-   * are a tie, and upstream breaks the tie on the rule id, which is a
-   * random UUID. So the winner would be decided at random, and the
-   * review could not say which rule applied.
+   * new one, `rule-update` for an existing rule. The latter matters: two
+   * rules with the same conditions are a tie, and upstream breaks the
+   * tie on the rule id, which is a random UUID. So the winner would be
+   * decided at random, and the review could not say which rule applied.
    *
    * Three things happen after the write:
    *
@@ -2139,15 +2165,22 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
    *     so only the rule effects are refreshed — re-resolving them would
    *     change what the user agreed to.
    */
-  const createRule = useCallback(
-    (rule: ReviewRule): Promise<CreateRuleOutcome> => {
+  const writeRule = useCallback(
+    (
+      method: 'rule-add' | 'rule-update',
+      toWrite: ReviewRule | RuleEntity,
+      // An UPDATE of an existing rule must first check that the budget
+      // still says what the review saw when the offer was made. Runs
+      // INSIDE the write guard, so two updates cannot both pass it.
+      verify?: () => Promise<CreateRuleOutcome | undefined>,
+    ): Promise<CreateRuleOutcome> => {
       // There is nothing to re-resolve before the file has been parsed.
       if (!stateRef.current) return Promise.resolve('failed');
 
-      // One rule write at a time. Two at once would both read the same
-      // list of rules, and both would decide to ADD — and two rules
-      // with the same conditions are a tie that upstream breaks on the
-      // rule id, which is a random UUID.
+      // One rule write at a time. Two at once could both read the same
+      // list of rules and both decide to ADD — and two rules with the
+      // same conditions are a tie that upstream breaks on the rule id,
+      // which is a random UUID.
       if (ruleWriteRef.current) return Promise.resolve('busy');
       ruleWriteRef.current = true;
 
@@ -2156,12 +2189,10 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
       // would say the same thing, but the compiler cannot see which
       // values a callback depends on across one.
       const write = (async () => {
-        const { method, rule: toWrite } = ruleToWrite(rulesRef.current, rule);
-
-        // The rule already says this: there is nothing to write, and a
-        // write that changes nothing still takes a step in the undo
-        // history and still syncs.
-        if (method === 'none') return 'unchanged';
+        if (verify) {
+          const refusal = await verify();
+          if (refusal) return refusal;
+        }
 
         let result: RuleWriteResult | undefined;
         try {
@@ -2266,6 +2297,69 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
         });
     },
     [accounts, commitState, fuzzyCache, refreshEffectsFor, resolveOptsFor],
+  );
+
+  /**
+   * Create a rule, or amend the one that already says it.
+   *
+   * Nothing in the review learns on its own: a rule exists because the
+   * user asked for one. `ruleToWrite` decides whether that means an ADD,
+   * an UPDATE (a rule with the same conditions already exists), or NO
+   * write at all (the rule already says exactly this).
+   */
+  const createRule = useCallback(
+    (rule: ReviewRule): Promise<CreateRuleOutcome> => {
+      const { method, rule: toWrite } = ruleToWrite(rulesRef.current, rule);
+      // A write that changes nothing still takes a step in the undo
+      // history and still syncs, so there is no write at all.
+      if (method === 'none') return Promise.resolve('unchanged');
+      return writeRule(method, toWrite);
+    },
+    [writeRule],
+  );
+
+  /**
+   * Update an existing rule in place, keeping its id.
+   *
+   * A WIDEN is not a create: the rule already exists, and the only thing
+   * changing is its vendor condition. Picking the widen item is the
+   * user's explicit confirmation, so there is no second prompt here.
+   */
+  const updateRule = useCallback(
+    (
+      rule: RuleEntity,
+      original: Pick<
+        RuleEntity,
+        'stage' | 'conditionsOp' | 'conditions' | 'actions'
+      >,
+    ): Promise<CreateRuleOutcome> =>
+      writeRule('rule-update', rule, async () => {
+        // Read the budget NOW, not the review's cached copy: another
+        // device — or upstream's own rule editor — may have changed the
+        // rule since this review opened. Widening must not overwrite it.
+        let fresh: unknown;
+        try {
+          fresh = await send('rules-get');
+        } catch (err) {
+          // Not being able to READ is not evidence of a change: say the
+          // write failed, not that the rule changed.
+          console.error('The rule could not be checked before updating:', err);
+          return 'failed';
+        }
+        const current = (fresh as readonly RuleEntity[] | undefined)?.find(
+          candidate => candidate.id === rule.id,
+        );
+        if (
+          !current ||
+          current.stage !== original.stage ||
+          !sameConditions(current, original) ||
+          !sameActions(current, original)
+        ) {
+          return 'stale-rule';
+        }
+        return undefined;
+      }),
+    [writeRule],
   );
 
   const apply = useCallback(async (): Promise<boolean> => {
@@ -2811,6 +2905,7 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
     undo,
     setTrustLevel,
     createRule,
+    updateRule,
     saveSession,
     apply,
     close,
