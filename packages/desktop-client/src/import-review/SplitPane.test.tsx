@@ -34,6 +34,18 @@ function mkRow(overrides: Partial<PreviewRow> = {}): PreviewRow {
 }
 
 describe('the split pane', () => {
+  it('maps the Save split button to its key', () => {
+    // Symmetry with the transfer pane: Ctrl+Enter saves the split, and
+    // the button must carry the same key cap as its counterpart.
+    render(
+      <SplitPane row={mkRow()} categories={CATEGORIES} onCommit={vi.fn()} />,
+    );
+
+    const save = screen.getByTestId('import-review-split-save');
+    expect(save).toHaveTextContent('Save split');
+    expect(within(save).getByTestId('key-cap')).toHaveTextContent('Ctrl+Enter');
+  });
+
   it('points a leg at its own category', async () => {
     // A leg whose category is "Groceries" in the group "Everyday". The
     // name is not unique, so the picker points at the leg's own

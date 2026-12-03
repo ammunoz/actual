@@ -18,7 +18,8 @@ import type {
 } from '@actual-app/core/server/transactions/import/review/index';
 
 import { EditorPicker } from './EditorPicker';
-import { shouldIgnoreKeyEvent } from './keymap';
+import { KeyCap } from './KeyCap';
+import { SAVE_KEY, shouldIgnoreKeyEvent } from './keymap';
 import { transferTargets } from './transfer-mode';
 
 export type TransferPaneProps = {
@@ -211,11 +212,12 @@ export function TransferPane({
           data-testid="import-review-transfer-save"
         >
           <Trans>Save transfer</Trans>
+          <KeyCap>{SAVE_KEY}</KeyCap>
         </Button>
       </View>
 
       <Text style={{ color: theme.pageTextSubdued }}>
-        <Trans>Ctrl+Enter to save · Escape to cancel</Trans>
+        <Trans>Escape to cancel</Trans>
       </Text>
     </View>
   );
