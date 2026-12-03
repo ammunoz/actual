@@ -4,6 +4,7 @@ import {
   readIdentityMap,
   recordAccounts,
   suggestAccount,
+  suggestFromIdentities,
 } from './ofx-identity';
 import type { AccountRef, IdentityEntry } from './ofx-identity';
 
@@ -212,5 +213,87 @@ describe('suggestAccount', () => {
       suggestAccount(entry(), [{ id: 'taxes', name: 'Taxes' }]),
     ).toBeUndefined();
     expect(suggestAccount(undefined, OPEN)).toBeUndefined();
+  });
+});
+
+describe('suggestFromIdentities', () => {
+  function entry(overrides: Partial<IdentityEntry> = {}): IdentityEntry {
+    return {
+      accountId: 'checking',
+      updatedAt: 't3',
+      hits: 3,
+      lastN: [{ accountId: 'checking', at: 't3' }],
+      ...overrides,
+    };
+  }
+
+  it('suggests the account for a single identity', () => {
+    const map = new Map([['A', entry()]]);
+    expect(suggestFromIdentities(map, ['A'], OPEN)).toBe('checking');
+  });
+
+  it('suggests when two identities agree', () => {
+    const map = new Map([
+      ['A', entry()],
+      ['B', entry()],
+    ]);
+    expect(suggestFromIdentities(map, ['A', 'B'], OPEN)).toBe('checking');
+  });
+
+  it('suggests nothing when two identities disagree', () => {
+    const map = new Map([
+      ['A', entry()],
+      ['B', entry({ accountId: 'taxes' })],
+    ]);
+    expect(suggestFromIdentities(map, ['A', 'B'], OPEN)).toBeUndefined();
+  });
+
+  it('suggests when one identity suggests and the other is unknown', () => {
+    const map = new Map([['A', entry()]]);
+    expect(suggestFromIdentities(map, ['A', 'unknown'], OPEN)).toBe('checking');
+    expect(suggestFromIdentities(map, ['unknown', 'A'], OPEN)).toBe('checking');
+  });
+
+  it('keeps the suggestion when an unsure identity points at the same account', () => {
+    const lowHits = new Map([
+      ['A', entry()],
+      ['B', entry({ hits: 1 })],
+    ]);
+    expect(suggestFromIdentities(lowHits, ['A', 'B'], OPEN)).toBe('checking');
+    expect(suggestFromIdentities(lowHits, ['B', 'A'], OPEN)).toBe('checking');
+  });
+
+  it('suggests nothing when an unsure identity has recent history elsewhere', () => {
+    const recentException = new Map([
+      ['A', entry()],
+      ['B', entry({ lastN: [{ accountId: 'taxes', at: 't3' }] })],
+    ]);
+    expect(
+      suggestFromIdentities(recentException, ['A', 'B'], OPEN),
+    ).toBeUndefined();
+    expect(
+      suggestFromIdentities(recentException, ['B', 'A'], OPEN),
+    ).toBeUndefined();
+  });
+
+  it('suggests nothing when an entry points at a different account', () => {
+    const different = new Map([
+      ['A', entry()],
+      ['B', entry({ accountId: 'missing' })],
+    ]);
+    expect(suggestFromIdentities(different, ['A', 'B'], OPEN)).toBeUndefined();
+    expect(suggestFromIdentities(different, ['B', 'A'], OPEN)).toBeUndefined();
+  });
+
+  it('suggests nothing for empty or all-unknown identities', () => {
+    const map = new Map([['A', entry()]]);
+    expect(suggestFromIdentities(map, [], OPEN)).toBeUndefined();
+    expect(suggestFromIdentities(map, ['', 'unknown'], OPEN)).toBeUndefined();
+    expect(suggestFromIdentities(map, [''], OPEN)).toBeUndefined();
+  });
+
+  it('ignores duplicate identities', () => {
+    const map = new Map([['A', entry()]]);
+    expect(suggestFromIdentities(map, ['A', 'A'], OPEN)).toBe('checking');
   });
 });

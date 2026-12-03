@@ -90,7 +90,7 @@ import {
 } from './keymap';
 import type { ReviewAction } from './keymap';
 import { LeaveImportModal } from './LeaveImportModal';
-import { readIdentityMap, suggestAccount } from './ofx-identity';
+import { readIdentityMap, suggestFromIdentities } from './ofx-identity';
 import { OwnershipRow } from './OwnershipRow';
 import { ReviewColumns } from './review-columns';
 import { REVIEW_TITLE_ID, ReviewHeader, trustLevelLabel } from './ReviewHeader';
@@ -359,11 +359,14 @@ export function ImportPage({
         const identities = await send('ofx-parse-identity', {
           filepath: res[0],
         });
-        const identity = identities.find(id => id.length > 0);
-        if (identity) {
-          const entry = readIdentityMap(identityMapRaw).get(identity);
-          suggestion = suggestAccount(entry, openAccounts);
-        }
+        // Every identity in the file has a say, the same as for the
+        // mismatch warning: the picker is prefilled only when the ones it
+        // knows agree.
+        suggestion = suggestFromIdentities(
+          readIdentityMap(identityMapRaw),
+          identities,
+          openAccounts,
+        );
       } catch {
         // A file we cannot read for identity is still reviewable. The full
         // parse in the review owns the real error surface.
