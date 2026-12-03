@@ -146,6 +146,12 @@ export function SplitPane({
   // The problem that stops the split from being saved, if there is one.
   const [problem, setProblem] = useState<SplitErrorCode | null>(null);
 
+  // The leg the user was just sent to fill in. Adding a leg leaves it
+  // uncategorized on purpose — the split cannot be saved until it has one —
+  // so focus (and open) the NEW leg's category picker at once instead of
+  // making the user hunt for which of the legs is missing it.
+  const [focusCategoryId, setFocusCategoryId] = useState<string | null>(null);
+
   const domainLegs = legs.map(draft => draft.leg);
   const residual = splitResidual(domainLegs, target);
 
@@ -168,6 +174,13 @@ export function SplitPane({
     [categories],
   );
 
+  // The first leg that cannot be saved as it stands. The same test the
+  // commit uses, so the leg the message names and the leg it highlights
+  // are the one that actually stopped the save.
+  const firstUncategorizedIndex = domainLegs.findIndex(
+    leg => !leg.categoryId || !liveCategoryIds.has(leg.categoryId),
+  );
+
   const setLegAmount = (id: string, cents: number) => {
     setLegs(current =>
       current.map(draft =>
@@ -179,13 +192,25 @@ export function SplitPane({
   };
 
   const setLegCategory = (id: string, categoryId: string | undefined) => {
-    setLegs(current =>
-      current.map(draft =>
-        draft.id === id
-          ? { ...draft, leg: { ...draft.leg, categoryId } }
-          : draft,
-      ),
+    const next = legs.map(draft =>
+      draft.id === id ? { ...draft, leg: { ...draft.leg, categoryId } } : draft,
     );
+    setLegs(next);
+
+    // SPLIT-005 is about missing categories. When the user fixes the last
+    // one, drop the problem: leaving it set would show the generic
+    // sentence until the next save. With more than one missing, the
+    // problem STAYS — the message and the highlight advance to the next
+    // leg on the following render.
+    if (
+      problem === 'SPLIT-005' &&
+      next.every(
+        draft =>
+          draft.leg.categoryId && liveCategoryIds.has(draft.leg.categoryId),
+      )
+    ) {
+      setProblem(null);
+    }
   };
 
   const removeLeg = (id: string) => {
@@ -198,6 +223,11 @@ export function SplitPane({
   };
 
   const addAnotherLeg = () => {
+    // The id is made here, outside the state updater, so the same id can
+    // be handed to the category picker that has to take the focus. The
+    // updater may run later (or twice in Strict Mode), and a second
+    // `nextLegId()` inside it would drift from the id focused here.
+    const newId = nextLegId();
     setLegs(current => {
       const source = current.map(draft => draft.leg);
       const residual = splitResidual(source, target);
@@ -216,9 +246,10 @@ export function SplitPane({
           ...draft,
           leg: added[index],
         })),
-        { id: nextLegId(), leg: added[added.length - 1] },
+        { id: newId, leg: added[added.length - 1] },
       ];
     });
+    setFocusCategoryId(newId);
   };
 
   const distribute = () => {
@@ -341,15 +372,23 @@ export function SplitPane({
         const categoryName = leg.categoryId
           ? (categoryNames.get(leg.categoryId) ?? '')
           : '';
+        // A failed save names ONE leg. Mark the same one here, so the
+        // message and the field the user has to fix point at the same
+        // place instead of leaving them to count legs.
+        const isMissingCategory =
+          problem === 'SPLIT-005' && index === firstUncategorizedIndex;
 
         return (
           <View
             key={draft.id}
             data-testid="import-review-split-leg"
+            data-uncategorized={isMissingCategory ? 'true' : undefined}
             style={{
               gap: 4,
               padding: 6,
-              border: `1px solid ${theme.tableBorder}`,
+              border: `1px solid ${
+                isMissingCategory ? theme.errorText : theme.tableBorder
+              }`,
               borderRadius: 4,
             }}
           >
@@ -380,7 +419,16 @@ export function SplitPane({
                 />
               </View>
 
-              <View style={{ flex: 1 }}>
+              <View
+                style={{ flex: 1 }}
+                // Focus events bubble in React. The new leg's picker
+                // focuses itself on mount; clear the one-shot request
+                // FROM THAT FOCUS, not in an effect, so a later render
+                // cannot re-claim the focus from a field the user chose.
+                onFocus={() => {
+                  if (draft.id === focusCategoryId) setFocusCategoryId(null);
+                }}
+              >
                 <EditorPicker
                   label={t('Category')}
                   suggestions={categorySuggestions}
@@ -393,8 +441,10 @@ export function SplitPane({
                   allowNew={false}
                   // The pane has a picker per leg, and they all mount at
                   // once: only the focused one may claim the focus, or
-                  // the last one to mount would win.
-                  autoFocus={false}
+                  // the last one to mount would win. A NEW leg is the one
+                  // just added and still uncategorized, so it claims the
+                  // focus (and opens its list) as soon as it mounts.
+                  autoFocus={draft.id === focusCategoryId}
                   testId={`import-review-split-leg-category-${index}`}
                   errorText={t('No category matches that name')}
                   onPick={suggestion => {
@@ -448,7 +498,11 @@ export function SplitPane({
           data-testid="import-review-split-problem"
           style={{ color: theme.errorText }}
         >
-          {splitErrorMessage(problem, t)}
+          {problem === 'SPLIT-005' && firstUncategorizedIndex >= 0
+            ? t('Leg {{number}} has no category', {
+                number: firstUncategorizedIndex + 1,
+              })
+            : splitErrorMessage(problem, t)}
         </Text>
       ) : null}
 
