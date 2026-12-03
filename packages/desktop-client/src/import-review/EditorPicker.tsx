@@ -406,6 +406,8 @@ export function EditorPicker({
                       // room below: without it the header is tight
                       // against the first category beneath it.
                       padding: '4px 8px 2px',
+                      // Never squash a header: the list scrolls instead.
+                      flexShrink: 0,
                     }}
                   >
                     <Text style={{ color: theme.pageTextSubdued }}>
@@ -450,6 +452,11 @@ export function EditorPicker({
                   style={{
                     padding: '4px 8px',
                     cursor: 'default',
+                    // The decisive fix: rows keep their height when the
+                    // pane is short, and the list scrolls instead of
+                    // squeezing them together. `View` sets min-height 0,
+                    // so without this the rows would shrink.
+                    flexShrink: 0,
                     backgroundColor:
                       index === highlight
                         ? theme.menuAutoCompleteBackgroundHover
