@@ -187,3 +187,51 @@ export function suggestAccount(
   }
   return entry.accountId;
 }
+
+/**
+ * The account to prefill when a file carries several identities.
+ *
+ * Confident identities (those `suggestAccount` accepts) must all agree on one
+ * account. An identity with no entry is unknown and ignored. An identity with
+ * an entry that is not itself confident is only tolerated when it points at
+ * that same account and has no recent history somewhere else — e.g. a single
+ * past import into the candidate. Any entry pointing at a different account,
+ * a recent exception, or a candidate that is no longer open keeps the
+ * suggestion conservative. At least one identity must actually suggest an
+ * account, otherwise there is nothing to prefill.
+ */
+export function suggestFromIdentities(
+  map: ReadonlyMap<string, IdentityEntry>,
+  identities: readonly string[],
+  openAccounts: readonly AccountRef[],
+): string | undefined {
+  let suggestion: string | undefined;
+  const unsure: IdentityEntry[] = [];
+  for (const identity of new Set(identities)) {
+    if (identity.length === 0) continue;
+    const entry = map.get(identity);
+    // An identity we have never seen cannot contradict the others.
+    if (!entry) continue;
+    const candidate = suggestAccount(entry, openAccounts);
+    if (!candidate) {
+      unsure.push(entry);
+      continue;
+    }
+    if (suggestion && suggestion !== candidate) return undefined;
+    suggestion = candidate;
+  }
+
+  if (!suggestion) return undefined;
+  for (const entry of unsure) {
+    // A different account, a recent exception elsewhere, or a candidate that
+    // is no longer open all make the suggestion unsafe.
+    if (entry.accountId !== suggestion) return undefined;
+    if (entry.lastN.some(item => item.accountId !== suggestion)) {
+      return undefined;
+    }
+    if (!openAccounts.some(account => account.id === suggestion)) {
+      return undefined;
+    }
+  }
+  return suggestion;
+}
