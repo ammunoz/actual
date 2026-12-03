@@ -90,7 +90,7 @@ import {
 } from './keymap';
 import type { ReviewAction } from './keymap';
 import { LeaveImportModal } from './LeaveImportModal';
-import { readIdentityMap, suggestFromIdentities } from './ofx-identity';
+import { suggestFromIdentities } from './ofx-identity';
 import { OwnershipRow } from './OwnershipRow';
 import { ReviewColumns } from './review-columns';
 import { REVIEW_TITLE_ID, ReviewHeader, trustLevelLabel } from './ReviewHeader';
@@ -131,9 +131,9 @@ import {
 import { SplitPane } from './SplitPane';
 import { StatusChip } from './StatusChip';
 import { TransferPane } from './TransferPane';
-import { OFX_IDENTITY_MAP_PREF, toPayeeRefs } from './types';
+import { toPayeeRefs } from './types';
 import { useCursorAnnouncement } from './use-cursor-announcement';
-import { useCustomSyncedPref } from './use-custom-synced-pref';
+import { useIdentityMap } from './use-custom-synced-pref';
 import { useImportReview } from './use-import-review';
 import type { CreateRuleOutcome } from './use-import-review';
 import { storageKey, useImportSession } from './use-import-session';
@@ -312,7 +312,7 @@ export function ImportPage({
     kind: 'suggestion' | 'error';
     text: string;
   } | null>(null);
-  const [identityMapRaw] = useCustomSyncedPref(OFX_IDENTITY_MAP_PREF);
+  const [identityMap] = useIdentityMap();
 
   // `useAccounts` is a react-query hook: on a cold load `data` is undefined
   // until the list resolves, so the initial state above can be empty. Keep
@@ -370,7 +370,7 @@ export function ImportPage({
         // mismatch warning: the picker is prefilled only when the ones it
         // knows agree.
         suggestion = suggestFromIdentities(
-          readIdentityMap(identityMapRaw),
+          identityMap,
           identities,
           openAccounts,
         );
