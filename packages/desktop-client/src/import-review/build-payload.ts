@@ -41,15 +41,14 @@
 
 import {
   effectiveAmountCents,
-  effectiveTransferAccountId,
   evaluateRow,
   isSplitRow,
   normalizePayeeName,
   outcomeFor,
   rowKey,
   SplitValidationError,
+  TransferValidationError,
   validateSplit,
-  validateTransferRow,
 } from '@actual-app/core/server/transactions/import/review/index';
 import type {
   ImportPreviewState,
@@ -58,17 +57,17 @@ import type {
   TrustLevel,
 } from '@actual-app/core/server/transactions/import/review/index';
 
+import {
+  effectiveReviewTransferAccountId,
+  isRuledTransfer,
+} from './rule-effects';
 import type { RuleEffects } from './rule-effects';
 import { liveLegCategory } from './split-reconcile';
-import type { ImportReviewTransaction, ImportReviewUpdate } from './types';
-
-/** A budget payee, as the payload builder needs it. */
-export type ReviewPayeeRef = {
-  id: string;
-  name: string;
-  /** Set for the hidden per-account payee Actual keeps for transfers. */
-  transfer_acct?: string | null;
-};
+import type {
+  ImportReviewTransaction,
+  ImportReviewUpdate,
+  ReviewPayeeRef,
+} from './types';
 
 export type BuildPayloadOpts = {
   /** The budget account the rows are imported into. */
@@ -109,6 +108,39 @@ function findTransferPayeeId(
   payees: readonly ReviewPayeeRef[],
 ): string | undefined {
   return payees.find(p => p.transfer_acct === accountId)?.id;
+}
+
+/**
+ * Validate the transfer that will actually be sent, rule effects included.
+ *
+ * `validateTransferRow` in core reads only `effectiveTransferAccountId` —
+ * it cannot see a rule that named a transfer payee. For an unruled row it
+ * is the same check; for a ruled row the rule's account is the one that
+ * lands, so validation must use that and not the (possibly stale or
+ * cleared) edit the user made.
+ *
+ * A ruled transfer's target has a transfer payee BY CONSTRUCTION (the
+ * helper only recognises a payee that carries `transfer_acct`), so the
+ * "no transfer payee" error cannot arise for it. The self-transfer guard
+ * still applies: a rule must not make the row transfer to its own account.
+ */
+function validateReviewTransferRow(
+  row: PreviewRow,
+  accountId: string | undefined,
+  liveTransferAccountIds: ReadonlySet<string>,
+): TransferValidationError | null {
+  if (accountId === undefined) return null;
+  if (accountId === row.accountId) {
+    return new TransferValidationError(
+      'TRANSFER-002',
+      'TRANSFER-002: the transfer target is the account the row is in',
+    );
+  }
+  if (liveTransferAccountIds.has(accountId)) return null;
+  return new TransferValidationError(
+    'TRANSFER-001',
+    'TRANSFER-001: the transfer target has no transfer payee',
+  );
 }
 
 /**
@@ -209,6 +241,15 @@ function buildPayload(
   const liveTransferAccountIds = new Set(
     opts.payees.map(p => p.transfer_acct).filter((id): id is string => !!id),
   );
+  // A rule can make a row a transfer by naming a hidden transfer payee.
+  // The gate has to see that too, or `unknown-payee` would still hold a
+  // row whose payee the rule already settled.
+  const gateOpts = {
+    livePayeeNames,
+    ...(opts.ruleEffects && {
+      isRuledTransfer: isRuledTransfer(opts.ruleEffects, opts.payees),
+    }),
+  };
 
   const out: ImportReviewTransaction[] = [];
 
@@ -223,7 +264,7 @@ function buildPayload(
     // Actual's matching pass does `subDays(trans.date, 7)` before it looks
     // at `skipTransaction`. Marking the row is not enough: the throw
     // happens first.
-    const evaluation = evaluateRow(row, state.trustLevel, { livePayeeNames });
+    const evaluation = evaluateRow(row, state.trustLevel, gateOpts);
     if (!evaluation.willSend) continue;
 
     // A row the user DROPPED is still sent so it takes part in the
@@ -244,7 +285,16 @@ function buildPayload(
     // account's name as its payee — not a transfer, with nothing saying
     // so.
     if (!isDropped) {
-      const transferProblem = validateTransferRow(row, liveTransferAccountIds);
+      const effectiveTransfer = effectiveReviewTransferAccountId(
+        row,
+        opts.ruleEffects,
+        opts.payees,
+      );
+      const transferProblem = validateReviewTransferRow(
+        row,
+        effectiveTransfer,
+        liveTransferAccountIds,
+      );
       if (transferProblem) {
         throw transferProblem;
       }
@@ -257,7 +307,7 @@ function buildPayload(
     // to attach it to.
     const transferAccountId = isDropped
       ? undefined
-      : effectiveTransferAccountId(row);
+      : effectiveReviewTransferAccountId(row, opts.ruleEffects, opts.payees);
     const transferPayeeId = transferAccountId
       ? findTransferPayeeId(transferAccountId, opts.payees)
       : undefined;
@@ -427,7 +477,10 @@ function buildPayload(
       // A row cannot be both a transfer and a split. The domain clears
       // one when the other is set, so this can only fire through a bug —
       // and it is checked here because the row is about to be sent.
-      if (effectiveTransferAccountId(row) !== undefined) {
+      if (
+        effectiveReviewTransferAccountId(row, opts.ruleEffects, opts.payees) !==
+        undefined
+      ) {
         throw new SplitValidationError(
           'SPLIT-006',
           'SPLIT-006: a row cannot be both a transfer and a split',
@@ -527,6 +580,14 @@ export type BuildUpdateOpts = {
    * drop, a hard block or another skipping flag still refuses it.
    */
   allowDuplicateEditRowKeys?: ReadonlySet<string>;
+  /**
+   * What the budget's rules do to each row, keyed by the row's key.
+   *
+   * A rule that named a transfer payee makes the row a transfer on the
+   * update path too; without this the gate would still hold it on
+   * `unknown-payee` and the update would carry the wrong payee.
+   */
+  ruleEffects?: RuleEffects;
 };
 
 export type BuildUpdateResult = {
@@ -587,6 +648,12 @@ export function buildUpdatePayload(
   const liveTransferAccountIds = new Set(
     opts.payees.map(p => p.transfer_acct).filter((id): id is string => !!id),
   );
+  const gateOpts = {
+    livePayeeNames,
+    ...(opts.ruleEffects && {
+      isRuledTransfer: isRuledTransfer(opts.ruleEffects, opts.payees),
+    }),
+  };
   const updates: PendingUpdate[] = [];
 
   for (const row of state.rows) {
@@ -606,7 +673,7 @@ export function buildUpdatePayload(
     // refusal of THIS write: the row updates the transaction it already
     // belongs to, instead of going through the import's update path where
     // the user's edit would be lost. Every other flag still holds.
-    const evaluation = evaluateRow(row, state.trustLevel, { livePayeeNames });
+    const evaluation = evaluateRow(row, state.trustLevel, gateOpts);
     const duplicateAllowed =
       opts.allowDuplicateEditRowKeys?.has(key) === true &&
       duplicateBypassAllowed(row, evaluation, state.trustLevel);
@@ -670,12 +737,21 @@ export function buildUpdatePayload(
 
     let payeeNameToCreate: string | undefined;
 
-    const transferProblem = validateTransferRow(row, liveTransferAccountIds);
+    const effectiveTransfer = effectiveReviewTransferAccountId(
+      row,
+      opts.ruleEffects,
+      opts.payees,
+    );
+    const transferProblem = validateReviewTransferRow(
+      row,
+      effectiveTransfer,
+      liveTransferAccountIds,
+    );
     if (transferProblem) {
       throw transferProblem;
     }
 
-    const transferAccountId = effectiveTransferAccountId(row);
+    const transferAccountId = effectiveTransfer;
     const transferPayeeId = transferAccountId
       ? findTransferPayeeId(transferAccountId, opts.payees)
       : undefined;

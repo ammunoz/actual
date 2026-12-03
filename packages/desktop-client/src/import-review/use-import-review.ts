@@ -78,10 +78,9 @@ import {
   buildUpdatePayload,
   duplicateBypassAllowed,
 } from './build-payload';
-import type { ReviewPayeeRef } from './build-payload';
 import { findMismatch, readIdentityMap, recordAccounts } from './ofx-identity';
 import type { AccountMismatch } from './ofx-identity';
-import { ruleEffectsFor } from './rule-effects';
+import { isRuledTransfer, ruleEffectsFor } from './rule-effects';
 import type { ReportedRow, RuleEffects } from './rule-effects';
 import { ruleToWrite, sameActions, sameConditions } from './rules';
 import type { ReviewRule } from './rules';
@@ -101,6 +100,7 @@ import {
 } from './split-reconcile';
 import type { SplitTransactionUpdate } from './split-reconcile';
 import { transferErrorMessage } from './transfer-error-labels';
+import type { ReviewPayeeRef } from './types';
 import { OFX_IDENTITY_MAP_PREF, VENDOR_MAP_PREF } from './types';
 import { useCustomSyncedPref } from './use-custom-synced-pref';
 import { useImportSession } from './use-import-session';
@@ -2430,6 +2430,14 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
       const livePayeeNames = new Set(
         payees.map(payee => normalizePayeeName(payee.name)),
       );
+      // A rule can name a hidden transfer payee, which makes the row a
+      // transfer the resolver never saw. The gate needs to see that so
+      // `unknown-payee` does not hold the row.
+      const references = payeeRefs(payees);
+      const gateOpts = {
+        livePayeeNames,
+        isRuledTransfer: isRuledTransfer(ruleEffectsRef.current, references),
+      };
 
       // The gate's answer is needed twice below — to decide which duplicate
       // row is eligible, and to decide which split rows may be reconciled.
@@ -2437,9 +2445,7 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
       const evaluations = new Map<string, ReturnType<typeof evaluateRow>>();
       const eligibleRowKeys = new Set<string>();
       for (const row of liveState.rows) {
-        const evaluation = evaluateRow(row, liveState.trustLevel, {
-          livePayeeNames,
-        });
+        const evaluation = evaluateRow(row, liveState.trustLevel, gateOpts);
         evaluations.set(rowKey(row), evaluation);
         if (duplicateBypassAllowed(row, evaluation, liveState.trustLevel)) {
           eligibleRowKeys.add(rowKey(row));
@@ -2515,6 +2521,7 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
         categories: categories.map(c => ({ id: c.id })),
         editedRowKeys: editedRowKeys.current,
         allowDuplicateEditRowKeys: new Set(duplicateMatches.keys()),
+        ruleEffects: ruleEffectsRef.current,
       });
 
       // The rows that are about to be updated are excluded from the
@@ -2835,14 +2842,19 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
     // The gate needs the live payee names to tell whether a payee the user
     // picked still has to be created.
     const livePayeeNames = new Set(payees.map(p => normalizePayeeName(p.name)));
-    const opts = { livePayeeNames };
+    const opts = {
+      livePayeeNames,
+      // A ruled transfer has an existing payee, so it is not held by the
+      // payee-uncertainty flags.
+      isRuledTransfer: isRuledTransfer(ruleEffects, payeeRefs(payees)),
+    };
 
     // The rows are evaluated ONCE: the summary reads the same evaluations
     // the badges do.
     const map = evaluateRows(state, opts);
 
     return { summary: summarize(state, map), evaluations: map };
-  }, [state, payees]);
+  }, [state, payees, ruleEffects]);
 
   /**
    * Read the rules again, and ask the engine what they do to every row.

@@ -21,6 +21,20 @@ import type {
   VendorMap,
 } from '@actual-app/core/server/transactions/import/review/index';
 
+/**
+ * A budget payee, as the payload builder and the transfer helpers need it.
+ *
+ * Lives here rather than in `build-payload` so modules that only need to
+ * resolve a transfer (such as `rule-effects`) do not depend on the payload
+ * builder just for a type.
+ */
+export type ReviewPayeeRef = {
+  id: string;
+  name: string;
+  /** Set for the hidden per-account payee Actual keeps for transfers. */
+  transfer_acct?: string | null;
+};
+
 export type {
   Flag,
   FlagCode,

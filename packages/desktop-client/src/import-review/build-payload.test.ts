@@ -12,6 +12,7 @@ import {
   buildUpdatePayload,
   duplicateBypassAllowed,
 } from './build-payload';
+import type { RuleEffects } from './rule-effects';
 
 const PAYEES = [
   { id: 'p-coffee', name: 'Demo Coffee Shop', transfer_acct: null },
@@ -401,6 +402,44 @@ describe('the update path of a transfer', () => {
   it('refuses a transfer target the budget cannot honour', () => {
     const state = buildTransferState({ transferAccountId: 'a-nope' });
     expect(() => buildUpdatePayload(state, opts)).toThrow(/TRANSFER-001/);
+  });
+
+  it('a rule effect on a matched row is ignored by the real data flow', () => {
+    // `ruleEffectsFor` deliberately SKIPS matched rows: the import's update
+    // path keeps the existing value, so a rule cannot change such a row.
+    // That means a ruled transfer can never reach this update payload from
+    // the review — the entry below is hypothetical, supplied only to check
+    // that a normal update is unaffected when no effect is present.
+    const state = buildTransferState({ memo: 'a note' });
+    const withoutEffects = buildUpdatePayload(state, opts);
+    const withEmptyEffects = buildUpdatePayload(state, {
+      ...opts,
+      ruleEffects: new Map(),
+    });
+    expect(withEmptyEffects).toEqual(withoutEffects);
+  });
+
+  it('honours a ruled transfer entry defensively if one ever reaches here', () => {
+    // The real data flow excludes matched rows from rule effects, so this
+    // cannot happen today. It is wired anyway: if it ever did, treating the
+    // row as an ordinary payee would undo the rule's transfer silently.
+    const state = buildTransferState({ memo: 'a note' });
+    const ruledEffects: RuleEffects = new Map([
+      [
+        'row-0',
+        new Map([
+          [
+            'payee',
+            { field: 'payee' as const, ruleId: 'rule-1', value: 'p-transfer' },
+          ],
+        ]),
+      ],
+    ]);
+    const { updates } = buildUpdatePayload(state, {
+      ...opts,
+      ruleEffects: ruledEffects,
+    });
+    expect(updates[0].update.payee).toBe('p-transfer');
   });
 });
 
@@ -1525,5 +1564,93 @@ describe('buildApplyPayload — a user payee edit beats the resolver match', () 
       categories: CATEGORIES,
     });
     expect(payload[0].payee).toBe('p-coffee');
+  });
+});
+
+describe('a transfer made by a rule', () => {
+  /** A payee rule effect naming a hidden transfer payee. */
+  function ruledTransferEffects(): RuleEffects {
+    return new Map([
+      [
+        'row-0',
+        new Map([
+          [
+            'payee',
+            {
+              field: 'payee' as const,
+              ruleId: 'rule-1',
+              value: 'p-transfer',
+            },
+          ],
+        ]),
+      ],
+    ]);
+  }
+
+  it('sends the transfer payee even without a transfer edit', () => {
+    const state = buildState([mkRow()]);
+    const payload = buildApplyPayload(state, {
+      accountId: 'a-1',
+      payees: PAYEES,
+      categories: CATEGORIES,
+      ruleEffects: ruledTransferEffects(),
+    });
+    expect(payload[0].payee).toBe('p-transfer');
+  });
+
+  it('refuses a ruled transfer that is also a split (SPLIT-006)', () => {
+    const state = buildState([mkRow()]);
+    const split = {
+      ...state,
+      rows: state.rows.map(row => ({
+        ...row,
+        edits: {
+          ...row.edits,
+          splits: [
+            { amountCents: -1500, categoryId: 'c-groceries' },
+            { amountCents: -1000, categoryId: 'c-groceries' },
+          ],
+        },
+      })),
+    };
+    expect(() =>
+      buildApplyPayload(split, {
+        accountId: 'a-1',
+        payees: PAYEES,
+        categories: CATEGORIES,
+        ruleEffects: ruledTransferEffects(),
+      }),
+    ).toThrow(/SPLIT-006/);
+  });
+
+  it('does not hold a ruled transfer at cautious for unknown-payee', () => {
+    // The resolver raised `unknown-payee`, but the rule named an existing
+    // transfer payee — so the row's payee is known and it lands.
+    const state = buildState([
+      mkRow({ flags: [{ kind: 'unknown-payee', code: 'PAYEE-UNK-001' }] }),
+    ]);
+    const payload = buildApplyPayload(state, {
+      accountId: 'a-1',
+      payees: PAYEES,
+      categories: CATEGORIES,
+      ruleEffects: ruledTransferEffects(),
+    });
+    expect(payload[0].skipTransaction).toBeUndefined();
+  });
+
+  it('the rule payee wins over a user-chosen transfer', () => {
+    const state = buildState([
+      mkRow({ edits: { transferAccountId: 'a-other' } }),
+    ]);
+    const payload = buildApplyPayload(state, {
+      accountId: 'a-1',
+      payees: [
+        ...PAYEES,
+        { id: 'p-other', name: '', transfer_acct: 'a-other' },
+      ],
+      categories: CATEGORIES,
+      ruleEffects: ruledTransferEffects(),
+    });
+    expect(payload[0].payee).toBe('p-transfer');
   });
 });
