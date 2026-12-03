@@ -6,6 +6,7 @@ import {
   fingerprintRows,
   isUsableSession,
   MAX_SESSION_BYTES,
+  migrateSession,
   readSession,
   sessionToPreviewState,
   staleRowNames,
@@ -94,9 +95,9 @@ describe('buildSession', () => {
     expect(isUsableSession(older)).toBe(false);
   });
 
-  it('discards a version 3 session without identities', () => {
-    // v3 sessions have no ofxIdentities, so a resumed review could not
-    // warn about a mismatched account. Discard rather than resume blindly.
+  it('refuses a version 3 session until it is migrated', () => {
+    // v3 sessions have no ofxIdentities. `isUsableSession` still requires
+    // the current format; `readSession` migrates them before validating.
     const older = { ...session(), v: 3 };
     expect(isUsableSession(older)).toBe(false);
   });
@@ -165,6 +166,48 @@ describe('the session as a string', () => {
   it('refuses a session from another version', () => {
     const older = { ...session(), v: 0 };
     expect(isUsableSession(older)).toBe(false);
+  });
+
+  it('migrates a version 3 session into a usable version 4 one', () => {
+    // v4 added only ofxIdentities, so a v3 review is worth keeping: it is
+    // upgraded with no identities, then validated like any other session.
+    const v3: Record<string, unknown> = { ...session(), v: 3 };
+    delete v3.ofxIdentities;
+
+    const read = readSession(JSON.stringify(v3));
+
+    expect(read?.v).toBe(4);
+    expect(read?.ofxIdentities).toEqual([]);
+    expect(read?.rows).toHaveLength(1);
+    expect(isUsableSession(read)).toBe(true);
+  });
+
+  it('discards a malformed version 3 session', () => {
+    // Migration does not bypass validation: a broken v3 blob is no more
+    // usable than a broken v4 one.
+    const v3: Record<string, unknown> = {
+      ...session(),
+      v: 3,
+      focusedIndex: -1,
+    };
+    delete v3.ofxIdentities;
+    expect(readSession(JSON.stringify(v3))).toBeUndefined();
+  });
+
+  it('leaves a version 2 session alone so it is discarded', () => {
+    // v2 held a routing the review no longer understands. There is no
+    // migration for it, so it fails validation and comes back undefined.
+    const v2 = { ...session(), v: 2 };
+    expect(migrateSession(v2)).toBe(v2);
+    expect(readSession(JSON.stringify(v2))).toBeUndefined();
+  });
+
+  it('leaves a version 4 session unchanged', () => {
+    const v4 = { ...session(), ofxIdentities: ['BANKID|ACCTID'] };
+    expect(migrateSession(v4)).toBe(v4);
+    expect(readSession(JSON.stringify(v4))?.ofxIdentities).toEqual([
+      'BANKID|ACCTID',
+    ]);
   });
 
   it.each([
@@ -267,6 +310,22 @@ describe('staleRowNames', () => {
     const saved = session();
     saved.rows[0].edits.splits = [{ amountCents: -2500, categoryId: 'c-gone' }];
     expect(staleRowNames(saved, live)).toContain('c-gone');
+  });
+
+  it('says when the transfer account is gone', () => {
+    // Applying a transfer to a deleted account fails with TRANSFER-001,
+    // so the resumed review must not let it through.
+    const saved = session();
+    saved.rows[0].edits.transferAccountId = 'a-gone';
+    expect(staleRowNames(saved, live)).toContain('a-gone');
+  });
+
+  it('says nothing when the transfer was cleared', () => {
+    // An empty string means the user cleared the transfer, not that an
+    // account with no id was picked.
+    const saved = session();
+    saved.rows[0].edits.transferAccountId = '';
+    expect(staleRowNames(saved, live)).toEqual([]);
   });
 
   it('says nothing about a payee the user TYPED', () => {

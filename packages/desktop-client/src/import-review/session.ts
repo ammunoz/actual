@@ -28,18 +28,21 @@ import type {
 /**
  * The format version.
  *
- * A session written by an older version of the review is discarded rather
- * than half-understood.
+ * A session written by an older version of the review is migrated when the
+ * difference is a field we can supply, and discarded when we cannot.
  *
  * Version 3 is the review without multi-account routing: a version 2
  * session held a routing — which rows went into which account — and that
  * routing is gone, so a version 2 session is discarded rather than
  * restored with its account choices silently dropped.
  *
- * Version 4 adds `ofxIdentities`, the bank's own account ids from the file.
- * A resumed review does not re-read the file, so without them it could not
- * warn that the file's identity points at a different account. A version 3
- * session is discarded rather than resumed with that warning missing.
+ * Version 4 adds only `ofxIdentities`, the bank's own account ids from the
+ * file. A resumed review does not re-read the file, so without them it
+ * could not warn that the file's identity points at a different account.
+ * A version 3 session is upgraded with an empty identity list: there is no
+ * warning to show, but the decisions the user made are worth keeping. The
+ * upgraded session is still validated, so a malformed v3 blob is discarded
+ * just like a malformed v4 one.
  */
 export const SESSION_VERSION = 4;
 
@@ -267,6 +270,26 @@ function isEdits(value: unknown): value is PreviewEdits {
 }
 
 /**
+ * Pure: bring a stored session up to the current format.
+ *
+ * Version 4 added only `ofxIdentities`, which a v3 session cannot carry.
+ * Supplying an empty list means the resumed review simply has no identity
+ * warning to show; every other decision is kept. The result is validated
+ * by `isUsableSession` as usual, so a malformed v3 blob is still discarded.
+ * Older versions are left alone and fail validation, as are unknown ones.
+ */
+export function migrateSession(raw: unknown): unknown {
+  if (
+    typeof raw === 'object' &&
+    raw !== null &&
+    (raw as { v?: unknown }).v === 3
+  ) {
+    return { ...raw, v: SESSION_VERSION, ofxIdentities: [] };
+  }
+  return raw;
+}
+
+/**
  * Pure: read a session out of a stored string.
  *
  * A malformed payload is treated as no session rather than an error.
@@ -277,7 +300,8 @@ export function readSession(
   if (!raw) return undefined;
   try {
     const parsed: unknown = JSON.parse(raw);
-    return isUsableSession(parsed) ? parsed : undefined;
+    const migrated = migrateSession(parsed);
+    return isUsableSession(migrated) ? migrated : undefined;
   } catch {
     return undefined;
   }
@@ -294,8 +318,11 @@ export function writeSession(session: ImportReviewSession): string {
  * Pure: the rows of a session that point at something the budget no
  * longer has.
  *
- * The names are returned, so the user is told WHAT is missing rather
- * than being handed a review that cannot be imported.
+ * What is returned is what the session holds: an account, category or
+ * transfer-target ID, or a picked payee's NAME. A deleted account or
+ * category has no name left in the live lists to look up, so its ID is
+ * all there is. The point is that the user is told something is missing
+ * rather than being handed a review that cannot be imported.
  */
 export function staleRowNames(
   session: ImportReviewSession,
@@ -320,6 +347,18 @@ export function staleRowNames(
     if (edits.categoryId !== undefined && edits.categoryId !== '') {
       if (!categoryIds.has(edits.categoryId)) {
         stale.add(edits.categoryId);
+      }
+    }
+    // A transfer target is an account of the budget, so it can be deleted
+    // while the review is put aside. Applying such a row would fail with
+    // TRANSFER-001. The empty string means the transfer was CLEARED, not
+    // that an account with no id was picked.
+    if (
+      edits.transferAccountId !== undefined &&
+      edits.transferAccountId !== ''
+    ) {
+      if (!accountIds.has(edits.transferAccountId)) {
+        stale.add(edits.transferAccountId);
       }
     }
     if (edits.payeeCanonical !== undefined && edits.payeeCanonical !== '') {
