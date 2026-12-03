@@ -1,16 +1,21 @@
 import type {
   PreviewEdits,
+  PreviewRow,
   PreviewSplitLeg,
 } from '@actual-app/core/server/transactions/import/review/index';
 import type { AppliedRule } from '@actual-app/core/types/models/transaction';
 
 import {
   editChangesRuledField,
+  effectiveReviewTransferAccountId,
+  isRuledTransfer,
+  ruledTransferAccountId,
   ruleEffectsFor,
   visibleEffectFor,
   visibleEffectsFor,
 } from './rule-effects';
-import type { ReportedRow, RuleEffect } from './rule-effects';
+import type { ReportedRow, RuleEffect, RuleEffects } from './rule-effects';
+import type { ReviewPayeeRef } from './types';
 
 /**
  * What the review does with the rules' report.
@@ -413,5 +418,127 @@ describe('the values the review shows', () => {
     );
 
     expect(effects.get('row-0')?.get('category')?.value).toBeNull();
+  });
+});
+
+describe('the transfers a rule makes', () => {
+  const PAYEES: readonly ReviewPayeeRef[] = [
+    { id: 'p-vendor', name: 'Demo Vendor', transfer_acct: null },
+    { id: 'p-transfer', name: '', transfer_acct: 'a-savings' },
+  ];
+
+  function row(overrides: Partial<PreviewRow> = {}): PreviewRow {
+    return {
+      accountId: 'a-checking',
+      importedId: 't-1',
+      previewKey: 'row-0',
+      date: '2026-09-07',
+      amountCents: -2500,
+      payeeRaw: 'Demo Vendor',
+      payeeCanonical: '',
+      payeeMatchSource: 'none',
+      flags: [],
+      decision: 'pending',
+      edits: {},
+      ...overrides,
+    } as PreviewRow;
+  }
+
+  function effects(value: string): RuleEffects {
+    return new Map([
+      [
+        'row-0',
+        new Map([
+          ['payee', { field: 'payee' as const, ruleId: 'rule-1', value }],
+        ]),
+      ],
+    ]);
+  }
+
+  it('finds the transfer account on the payee the rule named', () => {
+    expect(ruledTransferAccountId(effects('p-transfer'), row(), PAYEES)).toBe(
+      'a-savings',
+    );
+  });
+
+  it('does not treat an ordinary ruled payee as a transfer', () => {
+    expect(
+      ruledTransferAccountId(effects('p-vendor'), row(), PAYEES),
+    ).toBeUndefined();
+  });
+
+  it('does not treat a transfer to the row own account as a transfer', () => {
+    // The apply step rejects a self-transfer with TRANSFER-002. Recognising
+    // it here would clear the row's payee flags and let it past the gate,
+    // only to fail the whole apply. Leaving the flags in place keeps the
+    // row held until the rule is fixed.
+    const selfTransfer = [
+      ...PAYEES,
+      { id: 'p-self', name: '', transfer_acct: 'a-checking' },
+    ];
+    expect(
+      ruledTransferAccountId(effects('p-self'), row(), selfTransfer),
+    ).toBeUndefined();
+    expect(isRuledTransfer(effects('p-self'), selfTransfer)(row())).toBe(false);
+    expect(
+      effectiveReviewTransferAccountId(row(), effects('p-self'), selfTransfer),
+    ).toBeUndefined();
+  });
+
+  it('does not treat an unknown payee id as a transfer', () => {
+    expect(
+      ruledTransferAccountId(effects('p-gone'), row(), PAYEES),
+    ).toBeUndefined();
+  });
+
+  it('exposes a callback the gate can use', () => {
+    const yes = isRuledTransfer(effects('p-transfer'), PAYEES);
+    const no = isRuledTransfer(effects('p-vendor'), PAYEES);
+    expect(yes(row())).toBe(true);
+    expect(no(row())).toBe(false);
+  });
+
+  it('a ruled transfer wins over an explicit user transfer', () => {
+    const ruled = effects('p-transfer');
+    const withEdit = row({ edits: { transferAccountId: 'a-other' } });
+    expect(effectiveReviewTransferAccountId(withEdit, ruled, PAYEES)).toBe(
+      'a-savings',
+    );
+  });
+
+  it('a ruled transfer wins over a CLEARED transfer', () => {
+    const ruled = effects('p-transfer');
+    const cleared = row({ edits: { transferAccountId: '' } });
+    expect(effectiveReviewTransferAccountId(cleared, ruled, PAYEES)).toBe(
+      'a-savings',
+    );
+  });
+
+  it('falls back to the core helper when no rule set a transfer payee', () => {
+    const ordinary = effects('p-vendor');
+    expect(
+      effectiveReviewTransferAccountId(
+        row({ edits: { transferAccountId: 'a-other' } }),
+        ordinary,
+        PAYEES,
+      ),
+    ).toBe('a-other');
+    expect(
+      effectiveReviewTransferAccountId(
+        row({ matchedTransferAccountId: 'a-detected' }),
+        ordinary,
+        PAYEES,
+      ),
+    ).toBe('a-detected');
+    expect(
+      effectiveReviewTransferAccountId(
+        row({
+          edits: { transferAccountId: '' },
+          matchedTransferAccountId: 'a-detected',
+        }),
+        ordinary,
+        PAYEES,
+      ),
+    ).toBeUndefined();
   });
 });

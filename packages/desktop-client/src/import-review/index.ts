@@ -12,6 +12,7 @@ export type { ImportPageProps } from './ImportPage';
 export {
   buildImportModal,
   isKeyboardReviewFile,
+  useImportEntry,
   useOpenImportModalFor,
 } from './open-import-modal';
 export type { ImportModalDescriptor } from './open-import-modal';
@@ -23,7 +24,7 @@ export {
 } from './build-payload';
 export type { BuildPayloadOpts } from './build-payload';
 
-export { useImportReviewCommand } from './command';
+export { shouldBlockCommandBar, useImportReviewCommand } from './command';
 export type {
   ImportReviewCommandItem,
   UseImportReviewCommand,

@@ -215,6 +215,97 @@ test.describe('Keyboard import review', () => {
   }
 
   /**
+   * A synced-pref key for one OFX identity.
+   *
+   * The app stores one pref per identity rather than one JSON map: the key
+   * is `import-review.ofx-identity.` plus a 64-bit FNV-1a hash of the
+   * identity's UTF-8 bytes, as a fixed 16-char hex string. This is a copy
+   * of `identityPrefKey` in `src/import-review/ofx-identity-prefs.ts` —
+   * e2e tests do not import from `src`, so the algorithm is repeated here.
+   */
+  function identityPrefKey(identity: string): string {
+    let hash = 0xcbf29ce484222325n;
+    for (const byte of new TextEncoder().encode(identity)) {
+      hash ^= BigInt(byte);
+      hash = (hash * 0x100000001b3n) & 0xffffffffffffffffn;
+    }
+    return `import-review.ofx-identity.${hash.toString(16).padStart(16, '0')}`;
+  }
+
+  /**
+   * Seed a remembered OFX identity directly through IPC.
+   *
+   * The value format is `{ identity, entry }` (see `serializeIdentityEntry`
+   * in `src/import-review/ofx-identity-prefs.ts`); the identity itself is
+   * stored in the value, not in the hashed key.
+   */
+  async function seedIdentityEntry(
+    identity: string,
+    accountId: string,
+    // Recent, not a fixed date: entries older than a year are pruned, so a
+    // hard-coded date would make these tests fail once it ages out.
+    updatedAt = new Date(Date.now() - 60_000).toISOString(),
+    hits = 3,
+  ) {
+    await page.evaluate(
+      async ({ key, value }) => {
+        const $send = (
+          window as unknown as {
+            $send: <T>(type: string, args?: unknown) => Promise<T>;
+          }
+        ).$send;
+        await $send('preferences/save', { id: key, value });
+      },
+      {
+        key: identityPrefKey(identity),
+        value: JSON.stringify({
+          identity,
+          entry: { accountId, updatedAt, hits, lastN: [] },
+        }),
+      },
+    );
+  }
+
+  /**
+   * Put the keyboard back on the grid before dispatching synthetic key
+   * events. The hotkeys listen on `document`, but the review's handler
+   * ignores row keys while a control has the focus.
+   */
+  async function focusGridForHeldKey(dialog: ReturnType<Page['getByTestId']>) {
+    await dialog.getByTestId('import-review-grid').focus();
+    await expect(dialog.getByTestId('import-review-grid')).toBeFocused();
+  }
+
+  /**
+   * Dispatch a keydown that the browser marks as an auto-repeat. A held
+   * key is one initial press followed by a stream of these; the review
+   * ignores the repeats for destructive keys but still acts on the first.
+   *
+   * The hotkeys listen on `document`, so the event has to bubble from a
+   * node inside it. `code` is what react-hotkeys-hook matches on.
+   */
+  async function pressRepeatedKey(key: string, code: string, repeat: boolean) {
+    await page.evaluate(
+      ({ key, code, repeat }) => {
+        const target =
+          document.activeElement instanceof HTMLElement
+            ? document.activeElement
+            : document.body;
+        target.dispatchEvent(
+          new KeyboardEvent('keydown', {
+            key,
+            code,
+            repeat,
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+      },
+      { key, code, repeat },
+    );
+  }
+
+  /**
    * Hand a file to the import button.
    *
    * The chooser dance is the same for every file, so it lives here: a
@@ -431,7 +522,9 @@ NEWFILEUID:NONE
     const dialog = page.getByTestId('import-review-shell');
     await expect(dialog).toBeVisible();
     // The review's own header, not Actual's import modal.
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
     // The heading says where the rows are going: the account the review
     // was opened for. It is the only place the destination is shown.
     const destination = dialog.getByTestId('import-review-destination');
@@ -482,7 +575,9 @@ NEWFILEUID:NONE
     await importOfx();
 
     const dialog = page.getByTestId('import-review-shell');
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
 
     // The three rows from the fixture. Each name appears twice: once as
     // the raw vendor string and once as the resolved payee.
@@ -520,7 +615,9 @@ NEWFILEUID:NONE
     // The first import puts the three transactions in the budget.
     await importOfx();
     let dialog = page.getByTestId('import-review-shell');
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
     await dialog.getByRole('button', { name: 'Import' }).click();
     await expect(dialog).not.toBeVisible();
     await expect(accountPage.transactionTableRow).toHaveCount(3);
@@ -531,7 +628,9 @@ NEWFILEUID:NONE
     // budget and update them in place.
     await importOfx();
     dialog = page.getByTestId('import-review-shell');
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
 
     const rows = dialog.getByTestId('import-review-row');
     await expect(rows).toHaveCount(3);
@@ -593,7 +692,9 @@ NEWFILEUID:NONE
     await importOfx();
 
     const dialog = page.getByTestId('import-review-shell');
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
 
     const rows = dialog.getByTestId('import-review-row');
     await expect(rows).toHaveCount(3);
@@ -620,7 +721,9 @@ NEWFILEUID:NONE
     await importOfx();
 
     const dialog = page.getByTestId('import-review-shell');
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
 
     const rows = dialog.getByTestId('import-review-row');
     await expect(rows).toHaveCount(3);
@@ -648,7 +751,9 @@ NEWFILEUID:NONE
     await page.keyboard.press('Enter');
     await expect(commandBar).not.toBeVisible();
 
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
     await expect(rows).toHaveCount(3);
     await expect(
       dialog.getByTestId('import-review-notes').first(),
@@ -667,7 +772,9 @@ NEWFILEUID:NONE
     await importOfx();
 
     const dialog = page.getByTestId('import-review-shell');
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
 
     const rows = dialog.getByTestId('import-review-row');
     await expect(rows).toHaveCount(3);
@@ -711,7 +818,9 @@ NEWFILEUID:NONE
     await importOfx();
 
     const dialog = page.getByTestId('import-review-shell');
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
 
     const rows = dialog.getByTestId('import-review-row');
     await expect(rows).toHaveCount(3);
@@ -737,7 +846,9 @@ NEWFILEUID:NONE
     await importOfx();
 
     const dialog = page.getByTestId('import-review-shell');
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
 
     const rows = dialog.getByTestId('import-review-row');
     await expect(rows).toHaveCount(3);
@@ -768,7 +879,9 @@ NEWFILEUID:NONE
     await importOfx();
 
     const dialog = page.getByTestId('import-review-shell');
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
 
     const rows = dialog.getByTestId('import-review-row');
     await expect(rows).toHaveCount(3);
@@ -793,7 +906,9 @@ NEWFILEUID:NONE
     await importBlockedOfx();
 
     const dialog = page.getByTestId('import-review-shell');
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
 
     const hints = dialog.getByTestId('import-review-hints');
     await expect(hints).toBeVisible();
@@ -875,7 +990,9 @@ NEWFILEUID:NONE
     await importDuplicateOfx();
 
     const dialog = page.getByTestId('import-review-shell');
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
 
     const rows = dialog.getByTestId('import-review-row');
     await expect(rows).toHaveCount(2);
@@ -908,7 +1025,9 @@ NEWFILEUID:NONE
     await importOfx();
 
     const dialog = page.getByTestId('import-review-shell');
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
 
     const hints = dialog.getByTestId('import-review-hints');
     await expect(hints).toBeVisible();
@@ -943,7 +1062,9 @@ NEWFILEUID:NONE
     await importOfx();
 
     const dialog = page.getByTestId('import-review-shell');
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
 
     const rows = dialog.getByTestId('import-review-row');
     await expect(rows).toHaveCount(3);
@@ -995,7 +1116,9 @@ NEWFILEUID:NONE
     await importOfx();
 
     const dialog = page.getByTestId('import-review-shell');
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
 
     const rows = dialog.getByTestId('import-review-row');
     await expect(rows).toHaveCount(3);
@@ -1038,11 +1161,17 @@ NEWFILEUID:NONE
     // The rule is in the budget: it says what the vendor is, and what
     // the vendor becomes.
     //
+    // The trailing 4251 is a 4+ digit store id, so the rule's condition
+    // uses the derived STABLE PREFIX with `contains`, not the whole raw
+    // string with `is` (see vendor-pattern.ts / deriveVendorPattern). The
+    // canonical form drops the leading POS decoration, so the value is
+    // just `PURCHASE`.
+    //
     // The demo budget already has rules of its own — four of them,
     // linked to schedules — so a count is not the assertion. The
     // CONDITION is: exactly one rule says this.
     await expect(
-      rulesPage.page.getByText('imported payee is POS PURCHASE 4251'),
+      rulesPage.page.getByText('imported payee contains PURCHASE'),
     ).toHaveCount(1);
     await expect(rulesPage.page.getByText('set payee to Kroger')).toBeVisible();
   });
@@ -1088,7 +1217,7 @@ NEWFILEUID:NONE
 
     const rulesPage = await navigation.goToRulesPage();
     await expect(
-      rulesPage.page.getByText('imported payee is POS PURCHASE 4251'),
+      rulesPage.page.getByText('imported payee contains PURCHASE'),
     ).toHaveCount(1);
     await expect(
       rulesPage.page.getByText('set payee (name) to Demo New Payee'),
@@ -1424,7 +1553,9 @@ NEWFILEUID:NONE
     // did before — it does not evaluate rules — so the row is resolved
     // by its guess.
     await importOfx();
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
     await page.keyboard.press('1');
 
     // The import goes through.
@@ -1532,7 +1663,9 @@ NEWFILEUID:NONE
     await importBlockedOfx();
 
     const dialog = page.getByTestId('import-review-shell');
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
 
     const rows = dialog.getByTestId('import-review-row');
     await expect(rows).toHaveCount(3);
@@ -1572,7 +1705,9 @@ NEWFILEUID:NONE
     await importBlockedOfx();
 
     const dialog = page.getByTestId('import-review-shell');
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
 
     const rows = dialog.getByTestId('import-review-row');
     await expect(rows).toHaveCount(3);
@@ -1596,7 +1731,9 @@ NEWFILEUID:NONE
     await importBlockedOfx();
 
     const dialog = page.getByTestId('import-review-shell');
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
 
     const rows = dialog.getByTestId('import-review-row');
     await expect(rows).toHaveCount(3);
@@ -1632,7 +1769,9 @@ NEWFILEUID:NONE
     await importBlockedOfx();
 
     const dialog = page.getByTestId('import-review-shell');
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
 
     const rows = dialog.getByTestId('import-review-row');
     await expect(rows).toHaveCount(3);
@@ -1721,9 +1860,9 @@ NEWFILEUID:NONE
     // (The cursor is already on row 1, so check the row we just left.)
     await expect(rows.nth(0)).toHaveAttribute('data-decision', 'accept');
 
-    // And the edits are in the row: the notes the user typed. The list
-    // has no notes column, so the detail section is where they show —
-    // and the cursor has moved on, so the detail is showing the NEXT
+    // And the edits are in the row: the notes the user typed. The list's
+    // notes column truncates long notes, so the full text is checked in
+    // the detail section — and the cursor has moved on, so the detail is showing the NEXT
     // row until the user goes back.
     // The Notes field is always in the Evidence zone — the mockup shows a
     // dash when there are none — so "no notes" reads as a dash, not an
@@ -2010,7 +2149,9 @@ NEWFILEUID:NONE
     await importBlockedOfx();
 
     const dialog = page.getByTestId('import-review-shell');
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
 
     const rows = dialog.getByTestId('import-review-row');
     await expect(rows).toHaveCount(3);
@@ -2046,7 +2187,9 @@ NEWFILEUID:NONE
     await importBlockedOfx();
 
     const dialog = page.getByTestId('import-review-shell');
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
 
     const rows = dialog.getByTestId('import-review-row');
     await expect(rows).toHaveCount(3);
@@ -2089,7 +2232,9 @@ NEWFILEUID:NONE
     await importOfx();
 
     const dialog = page.getByTestId('import-review-shell');
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
 
     const rows = dialog.getByTestId('import-review-row');
     await expect(rows).toHaveCount(3);
@@ -2127,8 +2272,8 @@ NEWFILEUID:NONE
     // The row now carries the category, and the DETAIL carries the group
     // it belongs to, so two categories with the same name are
     // distinguishable. The group is evidence, not a thing to scan: it
-    // belongs to the row the user is on, and the list has five columns
-    // and no room for a sixth.
+    // belongs to the row the user is on, and the list's columns have no
+    // room for it.
     await expect(rows.nth(0)).toHaveText(/Deliberately Very Long/);
     await expect(
       dialog.getByTestId('import-review-category-group'),
@@ -3130,7 +3275,9 @@ NEWFILEUID:NONE
     await importOfx();
 
     const dialog = page.getByTestId('import-review-shell');
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
 
     const header = dialog.getByTestId('import-review-header');
     await expect(header).toBeVisible();
@@ -3655,9 +3802,9 @@ NEWFILEUID:NONE
     expect(afterOne.fraction).toBeGreaterThan(atStart.fraction);
   });
 
-  test('the list has five columns, and the payee is the wide one', async () => {
+  test('the list has six columns, and the payee is the wide one', async () => {
     accountPage = await navigation.createAccount({
-      name: 'Keyboard Review Five Columns',
+      name: 'Keyboard Review Six Columns',
       offBudget: false,
       balance: 0,
     });
@@ -3672,7 +3819,7 @@ NEWFILEUID:NONE
     ).toBeVisible();
 
     // The header's cells, in order. The list carries what you scan:
-    // when, who, what, how much, and where it stands. The category's
+    // when, who, what, the notes, how much, and where it stands. The category's
     // GROUP is evidence, and evidence is in the detail section.
     const headers = await dialog
       .getByTestId('import-review-header')
@@ -3682,7 +3829,14 @@ NEWFILEUID:NONE
         ),
       );
 
-    expect(headers).toEqual(['Date', 'Payee', 'Category', 'Amount', 'Status']);
+    expect(headers).toEqual([
+      'Date',
+      'Payee',
+      'Category',
+      'Notes',
+      'Amount',
+      'Status',
+    ]);
 
     // The payee is the only flexible column, and it has to be wide
     // enough that a payee name is never truncated. The comparison is
@@ -3696,7 +3850,7 @@ NEWFILEUID:NONE
         ),
       );
 
-    expect(widths.length).toBe(5);
+    expect(widths.length).toBe(6);
     const payeeWidth = widths[1];
     const categoryWidth = widths[2];
     const otherWidths = widths.filter((_, index) => index !== 1);
@@ -3802,7 +3956,9 @@ NEWFILEUID:NONE
     await importOfx();
 
     const dialog = page.getByTestId('import-review-shell');
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
     const grid = dialog.getByTestId('import-review-grid');
 
     // The rows are there: a list with no rows would satisfy every
@@ -3886,7 +4042,9 @@ NEWFILEUID:NONE
     await importOfxWithRows(60);
 
     const dialog = page.getByTestId('import-review-shell');
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
 
     const rows = dialog.getByTestId('import-review-row');
     await expect(rows).toHaveCount(60);
@@ -4165,7 +4323,9 @@ NEWFILEUID:NONE
     await importOfx();
 
     const dialog = page.getByTestId('import-review-shell');
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
     // The hint strip only appears once the review has parsed and rendered
     // its rows, so waiting for it is how the test knows the modal's own
     // hotkey scope is live.
@@ -4272,7 +4432,9 @@ NEWFILEUID:NONE
     await importBlockedOfx();
 
     const dialog = page.getByTestId('import-review-shell');
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
 
     const rows = dialog.getByTestId('import-review-row');
     await expect(rows).toHaveCount(3);
@@ -4308,7 +4470,9 @@ NEWFILEUID:NONE
     await importBlockedOfx();
 
     const dialog = page.getByTestId('import-review-shell');
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
 
     const rows = dialog.getByTestId('import-review-row');
     await expect(rows).toHaveCount(3);
@@ -4342,7 +4506,9 @@ NEWFILEUID:NONE
     await importBlockedOfx();
 
     const dialog = page.getByTestId('import-review-shell');
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
 
     const rows = dialog.getByTestId('import-review-row');
     await expect(rows).toHaveCount(3);
@@ -4358,7 +4524,9 @@ NEWFILEUID:NONE
     await expect(rows.nth(0)).not.toHaveText(/Demo Abandoned Vendor/);
     // The review itself is still open: escape cancelled the edit, it did
     // not discard the review.
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
   });
 
   test('u undoes a decision', async () => {
@@ -4373,7 +4541,9 @@ NEWFILEUID:NONE
     await importBlockedOfx();
 
     const dialog = page.getByTestId('import-review-shell');
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
 
     const rows = dialog.getByTestId('import-review-row');
     await expect(rows).toHaveCount(3);
@@ -4397,7 +4567,9 @@ NEWFILEUID:NONE
     await importBlockedOfx();
 
     const dialog = page.getByTestId('import-review-shell');
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
 
     const rows = dialog.getByTestId('import-review-row');
     await expect(rows).toHaveCount(3);
@@ -4424,14 +4596,18 @@ NEWFILEUID:NONE
     await importOfx();
 
     const dialog = page.getByTestId('import-review-shell');
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
 
     // The account page binds `t` to "add transaction", and the review
     // binds the same key for the transfer editor. The review owns the
     // keyboard, so the app's binding must not fire.
     await page.keyboard.press('t');
 
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
     await expect(
       page.getByRole('dialog').getByText('Add transaction'),
     ).toHaveCount(0);
@@ -4449,7 +4625,9 @@ NEWFILEUID:NONE
     await importOfx();
 
     const dialog = page.getByTestId('import-review-shell');
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
 
     // Nothing has been decided or edited, so there is nothing to lose and
     // nothing to ask about.
@@ -4471,7 +4649,9 @@ NEWFILEUID:NONE
     await importOfx();
 
     const dialog = page.getByTestId('import-review-shell');
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
 
     const rows = dialog.getByTestId('import-review-row');
     await expect(rows).toHaveCount(3);
@@ -4486,7 +4666,9 @@ NEWFILEUID:NONE
     const confirm = page.getByTestId('import-review-leave-confirm');
     await expect(confirm).toBeVisible();
     await expect(confirm).toContainText('Rows decided: 1');
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
 
     // The work is still there: the confirmation did not decide anything.
     await expect(rows.nth(0)).toHaveAttribute('data-decision', 'accept');
@@ -4504,7 +4686,9 @@ NEWFILEUID:NONE
     await importOfx();
 
     const dialog = page.getByTestId('import-review-shell');
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
 
     const rows = dialog.getByTestId('import-review-row');
     await expect(rows).toHaveCount(3);
@@ -4519,7 +4703,9 @@ NEWFILEUID:NONE
     // Escape goes back to the review rather than throwing it away.
     await page.keyboard.press('Escape');
     await expect(confirm).not.toBeVisible();
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
     await expect(rows.nth(0)).toHaveAttribute('data-decision', 'accept');
 
     // And the review still answers the keyboard: the button that had the
@@ -4540,7 +4726,9 @@ NEWFILEUID:NONE
     await importOfx();
 
     const dialog = page.getByTestId('import-review-shell');
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
 
     const rows = dialog.getByTestId('import-review-row');
     await expect(rows).toHaveCount(3);
@@ -4562,7 +4750,9 @@ NEWFILEUID:NONE
     // still there, with the decision intact.
     await page.keyboard.press('Enter');
     await expect(confirm).not.toBeVisible();
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
     await expect(rows.nth(0)).toHaveAttribute('data-decision', 'accept');
   });
 
@@ -4578,7 +4768,9 @@ NEWFILEUID:NONE
     await importOfx();
 
     const dialog = page.getByTestId('import-review-shell');
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
 
     const rows = dialog.getByTestId('import-review-row');
     await expect(rows).toHaveCount(3);
@@ -4610,7 +4802,9 @@ NEWFILEUID:NONE
     await importOfx();
 
     const dialog = page.getByTestId('import-review-shell');
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
 
     const rows = dialog.getByTestId('import-review-row');
     await expect(rows).toHaveCount(3);
@@ -4641,7 +4835,9 @@ NEWFILEUID:NONE
     await importOfx();
 
     const dialog = page.getByTestId('import-review-shell');
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
 
     const rows = dialog.getByTestId('import-review-row');
     await expect(rows).toHaveCount(3);
@@ -4652,7 +4848,9 @@ NEWFILEUID:NONE
 
     const confirm = page.getByTestId('import-review-leave-confirm');
     await expect(confirm).toBeVisible();
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
 
     // The confirmation takes the keyboard: the Back button has the focus
     // after the click, and the confirmation takes it back.
@@ -4673,7 +4871,9 @@ NEWFILEUID:NONE
     await importOfx();
 
     const dialog = page.getByTestId('import-review-shell');
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
 
     const rows = dialog.getByTestId('import-review-row');
     await expect(rows).toHaveCount(3);
@@ -4685,7 +4885,9 @@ NEWFILEUID:NONE
     // outside the review must still leave the review and its work alone.
     await page.locator('body').click({ position: { x: 5, y: 5 } });
 
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
     await expect(page.getByTestId('import-review-leave-confirm')).toHaveCount(
       0,
     );
@@ -4706,7 +4908,9 @@ NEWFILEUID:NONE
     await importOfx();
 
     const dialog = page.getByTestId('import-review-shell');
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
 
     const rows = dialog.getByTestId('import-review-row');
     await expect(rows).toHaveCount(3);
@@ -4726,7 +4930,9 @@ NEWFILEUID:NONE
     await expect(page.getByTestId('import-review-leave-confirm')).toHaveCount(
       0,
     );
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
   });
 
   test('the split editor opens with two legs', async () => {
@@ -4741,7 +4947,9 @@ NEWFILEUID:NONE
     await importOfx();
 
     const dialog = page.getByTestId('import-review-shell');
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
 
     const rows = dialog.getByTestId('import-review-row');
     await expect(rows).toHaveCount(3);
@@ -4777,7 +4985,9 @@ NEWFILEUID:NONE
     await importOfx();
 
     const dialog = page.getByTestId('import-review-shell');
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
 
     const rows = dialog.getByTestId('import-review-row');
     await expect(rows).toHaveCount(3);
@@ -4809,7 +5019,9 @@ NEWFILEUID:NONE
     await importOfx();
 
     const dialog = page.getByTestId('import-review-shell');
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
 
     const rows = dialog.getByTestId('import-review-row');
     await expect(rows).toHaveCount(3);
@@ -4851,7 +5063,9 @@ NEWFILEUID:NONE
     await importOfx();
 
     const dialog = page.getByTestId('import-review-shell');
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
 
     const rows = dialog.getByTestId('import-review-row');
     await expect(rows).toHaveCount(3);
@@ -4910,7 +5124,9 @@ NEWFILEUID:NONE
     await importOfx();
 
     const dialog = page.getByTestId('import-review-shell');
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
 
     const rows = dialog.getByTestId('import-review-row');
     await expect(rows).toHaveCount(3);
@@ -4952,7 +5168,9 @@ NEWFILEUID:NONE
     await importOfx();
 
     const dialog = page.getByTestId('import-review-shell');
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
 
     const rows = dialog.getByTestId('import-review-row');
     await expect(rows).toHaveCount(3);
@@ -5007,7 +5225,9 @@ NEWFILEUID:NONE
     await importOfx();
 
     const dialog = page.getByTestId('import-review-shell');
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
 
     const rows = dialog.getByTestId('import-review-row');
     await expect(rows).toHaveCount(3);
@@ -5048,7 +5268,9 @@ NEWFILEUID:NONE
     await importOfx();
 
     const dialog = page.getByTestId('import-review-shell');
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
 
     const rows = dialog.getByTestId('import-review-row');
     await expect(rows).toHaveCount(3);
@@ -5098,7 +5320,9 @@ NEWFILEUID:NONE
     await importOfx();
 
     const dialog = page.getByTestId('import-review-shell');
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
 
     const rows = dialog.getByTestId('import-review-row');
     await expect(rows).toHaveCount(3);
@@ -5132,7 +5356,9 @@ NEWFILEUID:NONE
     await importOfx();
 
     const dialog = page.getByTestId('import-review-shell');
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
 
     const rows = dialog.getByTestId('import-review-row');
     await expect(rows).toHaveCount(3);
@@ -5187,7 +5413,9 @@ NEWFILEUID:NONE
     await importOfx();
 
     const dialog = page.getByTestId('import-review-shell');
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
 
     const rows = dialog.getByTestId('import-review-row');
     await expect(rows).toHaveCount(3);
@@ -5233,7 +5461,9 @@ NEWFILEUID:NONE
     await importOfx();
 
     const dialog = page.getByTestId('import-review-shell');
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
 
     const rows = dialog.getByTestId('import-review-row');
     await expect(rows).toHaveCount(3);
@@ -5354,7 +5584,9 @@ NEWFILEUID:NONE
     await importOfx();
 
     const dialog = page.getByTestId('import-review-shell');
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
 
     await page.keyboard.press('Shift+Slash');
 
@@ -5366,7 +5598,9 @@ NEWFILEUID:NONE
     // Escape closes the overlay, and the review with it.
     await page.keyboard.press('Escape');
     await expect(help).not.toBeVisible();
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
   });
 
   test("the question mark opens the review's keys, not the app's help", async () => {
@@ -5424,7 +5658,9 @@ NEWFILEUID:NONE
     await importBlockedOfx();
 
     const dialog = page.getByTestId('import-review-shell');
-    await expect(dialog.getByText('Review import')).toBeVisible();
+    await expect(
+      dialog.getByRole('heading', { name: 'Review import' }),
+    ).toBeVisible();
 
     const rows = dialog.getByTestId('import-review-row');
     await expect(rows).toHaveCount(3);
@@ -5622,29 +5858,13 @@ NEWFILEUID:NONE
     )?.id;
     expect(rememberedId).toBeDefined();
 
+    // The sidebar's Import entry is ours, and it is hidden unless the
+    // keyboard review opt-in is on. Turn it on before looking for it.
+    await enableKeyboardReview();
+
     // Seed a dominant history: this file "usually" goes to the second
     // account. Raw IPC writes the DB but not Redux, so reload to load prefs.
-    await page.evaluate(
-      async ({ identity, accountId }) => {
-        const $send = (
-          window as unknown as {
-            $send: <T>(type: string, args?: unknown) => Promise<T>;
-          }
-        ).$send;
-        await $send('preferences/save', {
-          id: 'import-review.ofx-identity-map',
-          value: JSON.stringify({
-            [identity]: {
-              accountId,
-              updatedAt: '2026-01-01T00:00:00.000Z',
-              hits: 3,
-              lastN: [],
-            },
-          }),
-        });
-      },
-      { identity: 'DEMOBANK|DEMO-CHECKING-001', accountId: rememberedId },
-    );
+    await seedIdentityEntry('DEMOBANK|DEMO-CHECKING-001', rememberedId!);
     await page.reload();
 
     await page.getByTestId('sidebar-import').click();
@@ -5693,33 +5913,237 @@ NEWFILEUID:NONE
       return $send<string>('account-create', { name: 'Other Account' });
     });
 
-    await page.evaluate(
-      async ({ identity, accountId }) => {
-        const $send = (
-          window as unknown as {
-            $send: <T>(type: string, args?: unknown) => Promise<T>;
-          }
-        ).$send;
-        await $send('preferences/save', {
-          id: 'import-review.ofx-identity-map',
-          value: JSON.stringify({
-            [identity]: {
-              accountId,
-              updatedAt: '2026-01-01T00:00:00.000Z',
-              hits: 3,
-              lastN: [],
-            },
-          }),
-        });
-      },
-      { identity: 'DEMOBANK|DEMO-CHECKING-001', accountId: otherId },
-    );
+    await seedIdentityEntry('DEMOBANK|DEMO-CHECKING-001', otherId);
     await page.reload();
 
     await importOfx();
     await expect(
       page.getByTestId('import-review-account-warning'),
     ).toBeVisible();
+  });
+
+  test('the Import button is disabled while a help overlay or field editor is open', async () => {
+    accountPage = await navigation.createAccount({
+      name: 'Keyboard Review Disabled Import',
+      offBudget: false,
+      balance: 0,
+    });
+    await accountPage.waitFor();
+
+    await enableKeyboardReview();
+    await importOfx();
+
+    const dialog = page.getByTestId('import-review-shell');
+    await expect(dialog.getByTestId('import-review-row')).toHaveCount(3);
+    const importButton = dialog.getByTestId('import-review-import');
+    await expect(importButton).toBeEnabled();
+
+    // The help overlay owns the keyboard. Importing beneath it would apply
+    // the review with no way for the user to see what was pending.
+    await page.keyboard.press('Shift+Slash');
+    const help = dialog.getByTestId('import-review-help');
+    await expect(help).toBeVisible();
+    await expect(importButton).toBeDisabled();
+
+    await page.keyboard.press('Escape');
+    await expect(help).not.toBeVisible();
+    await expect(importButton).toBeEnabled();
+
+    // A field editor holds a value that has not been committed. Applying
+    // with `p` open used to lose what was being typed.
+    await page.keyboard.press('p');
+    const editor = dialog.getByTestId('import-review-editor');
+    await expect(editor).toBeVisible();
+    await expect(importButton).toBeDisabled();
+
+    await page.keyboard.press('Escape');
+    await expect(editor).not.toBeVisible();
+    await expect(importButton).toBeEnabled();
+  });
+
+  test('the focused row is the current one and the live region announces it', async () => {
+    accountPage = await navigation.createAccount({
+      name: 'Keyboard Review Announcement',
+      offBudget: false,
+      balance: 0,
+    });
+    await accountPage.waitFor();
+
+    await enableKeyboardReview();
+    await importOfx();
+
+    const dialog = page.getByTestId('import-review-shell');
+    const rows = dialog.getByTestId('import-review-row');
+    await expect(rows).toHaveCount(3);
+
+    // `aria-current`, not `aria-selected`: a table row is not a selectable
+    // gridcell, but the one row the cursor is on is the current one — the
+    // same row the detail section describes.
+    await expect(rows.nth(0)).toHaveAttribute('aria-current', 'true');
+    await expect(rows.nth(1)).not.toHaveAttribute('aria-current', 'true');
+
+    // Row keys are ignored while a control has the focus.
+    await focusGridForHeldKey(dialog);
+    await page.keyboard.press('j');
+    await expect(rows.nth(0)).not.toHaveAttribute('aria-current', 'true');
+    await expect(rows.nth(1)).toHaveAttribute('aria-current', 'true');
+    await expect(rows.nth(2)).not.toHaveAttribute('aria-current', 'true');
+
+    // A sighted person sees the focus ring; a screen reader gets the same
+    // fact from the live region. The announcement is debounced (250ms) so
+    // holding j does not queue a burst of speech, hence the polling.
+    const announcement = dialog.getByTestId(
+      'import-review-cursor-announcement',
+    );
+    await expect(announcement).toHaveAttribute('role', 'status');
+    await expect
+      .poll(() => announcement.textContent(), { timeout: 3000 })
+      .toContain('Row 2 of');
+  });
+
+  test('the sidebar Import entry follows the keyboard review opt-in', async () => {
+    accountPage = await navigation.createAccount({
+      name: 'Keyboard Review Sidebar Entry',
+      offBudget: false,
+      balance: 0,
+    });
+    await accountPage.waitFor();
+
+    // The feature is off by default, so there is no fork-added sidebar
+    // import to confuse the upstream button that needs an account.
+    await expect(page.getByTestId('sidebar-import')).toHaveCount(0);
+
+    await enableKeyboardReview();
+
+    // Turning the opt-in on brings the entry back without a reload: the
+    // same synced pref drives both sidebar implementations.
+    await expect(page.getByTestId('sidebar-import')).toHaveCount(1);
+    await expect(page.getByTestId('sidebar-import')).toBeVisible();
+
+    // And it still navigates to the standalone setup page.
+    await page.getByTestId('sidebar-import').click();
+    await expect(page).toHaveURL(/\/import$/);
+  });
+
+  test('Ctrl+K opens the command bar on the import setup screen', async () => {
+    // A bare `/import` is the setup screen: no account or file is chosen
+    // yet. It is an ordinary page, so the app's global shortcuts keep
+    // working there even though the review itself owns its scope.
+    await page.goto('/import');
+    await expect(
+      page.getByRole('button', { name: 'Choose a file' }),
+    ).toBeVisible();
+
+    await page.keyboard.press('ControlOrMeta+k');
+    const commandBar = page.getByRole('combobox', { name: 'Command Bar' });
+    await expect(commandBar).toBeVisible();
+  });
+
+  test('a long memo has its full text in the Notes cell tooltip', async () => {
+    accountPage = await navigation.createAccount({
+      name: 'Keyboard Review Long Memo',
+      offBudget: false,
+      balance: 0,
+    });
+    await accountPage.waitFor();
+
+    await enableKeyboardReview();
+    await importOfx();
+
+    const dialog = page.getByTestId('import-review-shell');
+    const rows = dialog.getByTestId('import-review-row');
+    await expect(rows).toHaveCount(3);
+
+    // A memo long enough to be truncated in the fixed-width column. The
+    // full value still belongs in the tooltip. (The header's Notes column
+    // is already asserted in 'the list has six columns...' — no duplicate.)
+    const longMemo =
+      'A deliberately long memo that cannot possibly fit in the notes column';
+    await page.keyboard.press('m');
+    const editor = dialog.getByTestId('import-review-editor');
+    await editor.getByTestId('import-review-editor-input').fill(longMemo);
+    await page.keyboard.press('Enter');
+    await expect(editor).not.toBeVisible();
+
+    const cell = rows.nth(0).getByTestId('import-review-row-notes');
+    await expect(cell).toContainText(longMemo.slice(0, 20));
+    await expect(cell.locator('[title]').first()).toHaveAttribute(
+      'title',
+      longMemo,
+    );
+  });
+
+  test('a held decision key decides only one row', async () => {
+    accountPage = await navigation.createAccount({
+      name: 'Keyboard Review Held Key',
+      offBudget: false,
+      balance: 0,
+    });
+    await accountPage.waitFor();
+
+    await enableKeyboardReview();
+    await importOfx();
+
+    const dialog = page.getByTestId('import-review-shell');
+    const rows = dialog.getByTestId('import-review-row');
+    await expect(rows).toHaveCount(3);
+
+    // One initial press, then two auto-repeats as a held key produces.
+    await focusGridForHeldKey(dialog);
+    await pressRepeatedKey('a', 'KeyA', false);
+    await pressRepeatedKey('a', 'KeyA', true);
+    await pressRepeatedKey('a', 'KeyA', true);
+
+    // Deciding a row is destructive: the repeats must not ride the cursor
+    // to the next rows and accept all three.
+    await expect(rows.nth(0)).toHaveAttribute('data-decision', 'accept');
+    await expect(rows.nth(1)).toHaveAttribute('data-decision', 'pending');
+    await expect(rows.nth(2)).toHaveAttribute('data-decision', 'pending');
+  });
+
+  test('an empty memo commits and the edit chain moves on', async () => {
+    accountPage = await navigation.createAccount({
+      name: 'Keyboard Review Empty Memo',
+      offBudget: false,
+      balance: 0,
+    });
+    await accountPage.waitFor();
+
+    await enableKeyboardReview();
+    await importOfx();
+
+    const dialog = page.getByTestId('import-review-shell');
+    const rows = dialog.getByTestId('import-review-row');
+    await expect(rows).toHaveCount(3);
+    const editor = dialog.getByTestId('import-review-editor');
+
+    // The chain's last field is the memo. Clearing it and pressing Enter
+    // used to do nothing, leaving the editor stuck (ammunoz/actual#9).
+    await page.keyboard.press('e');
+    await expect(editor).toHaveAttribute('data-field', 'payee');
+    await editor.getByTestId('import-review-editor-input').fill('Kroger');
+    await page.keyboard.press('Enter');
+    await expect(editor).toHaveAttribute('data-field', 'category');
+    await editor.getByTestId('import-review-editor-input').fill('Food');
+    await page.keyboard.press('Enter');
+    await expect(editor).toHaveAttribute('data-field', 'memo');
+
+    // The memo starts empty for this row; make sure the field is cleared
+    // rather than relying on its initial value.
+    await editor.getByTestId('import-review-editor-input').fill('');
+    await page.keyboard.press('Enter');
+
+    // The editor closes, the row is accepted and the cursor moves on.
+    await expect(editor).not.toBeVisible();
+    await expect(rows.nth(1)).toHaveAttribute('data-focused', 'true');
+    await expect(rows.nth(0)).toHaveAttribute('data-decision', 'accept');
+
+    // And the memo editor on its own commits an empty value too.
+    await page.keyboard.press('m');
+    await expect(editor).toHaveAttribute('data-field', 'memo');
+    await editor.getByTestId('import-review-editor-input').fill('');
+    await page.keyboard.press('Enter');
+    await expect(editor).not.toBeVisible();
   });
 
   test('the refined review surface in every theme', async () => {

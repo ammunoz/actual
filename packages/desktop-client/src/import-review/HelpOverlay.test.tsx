@@ -19,6 +19,17 @@ describe('the help overlay', () => {
     expect(screen.getByText(/not all-or-nothing/)).toBeInTheDocument();
   });
 
+  it('says the shortcuts follow US key positions', () => {
+    // Shift+4 and ? are matched by key CODE, not by the character printed
+    // on the cap, so a non-US layout needs to be told what the keys are.
+    render(<HelpOverlay />);
+
+    expect(
+      screen.getByText(/physical key positions of a US keyboard/),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/Shift\+4/)).toBeInTheDocument();
+  });
+
   it('lists every key the review understands', () => {
     render(<HelpOverlay />);
 
@@ -26,6 +37,20 @@ describe('the help overlay', () => {
     // added without showing up here.
     expect(screen.getByText('Next row')).toBeInTheDocument();
     expect(screen.getByText('Edit split')).toBeInTheDocument();
+  });
+
+  it('lists the keys owned by the editors', () => {
+    // The split and transfer panes own their keys while they are open;
+    // those bindings are not review-scope actions and so are not in the
+    // KEYMAP. They still have to be discoverable, without inventing fake
+    // keymap actions.
+    render(<HelpOverlay />);
+
+    expect(screen.getByText('In the editors')).toBeInTheDocument();
+    expect(
+      screen.getByText('Ctrl+Enter to save a split or transfer'),
+    ).toBeInTheDocument();
+    expect(screen.getByText('Escape to cancel')).toBeInTheDocument();
   });
 
   it('shows EVERY binding the keymap has', () => {

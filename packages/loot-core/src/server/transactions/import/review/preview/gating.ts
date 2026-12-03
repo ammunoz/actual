@@ -76,6 +76,21 @@ export type GateOpts = {
    * so leaving it on costs the user a badge, not a transaction.
    */
   livePayeeNames?: ReadonlySet<string>;
+
+  /**
+   * Whether a rule named a transfer payee on this row.
+   *
+   * Rules are a CLIENT concern: the preview reports what they did, but the
+   * core row deliberately does not carry rule effects. The caller supplies
+   * the predicate so the gate can see a transfer the resolver never saw.
+   *
+   * A ruled transfer already HAS its payee — the rule named an existing
+   * hidden transfer payee — so the payee-uncertainty flags raised when the
+   * FILE was parsed are moot. When this is absent the flags are left in
+   * place, which is the conservative answer for callers that cannot see
+   * rule effects.
+   */
+  isRuledTransfer?: (row: PreviewRow) => boolean;
 };
 
 /**
@@ -189,21 +204,34 @@ export function effectiveFlags(
   const userPickedPayee =
     chosenPayee !== undefined && chosenPayee.trim() !== '';
   const userPickedAmount = row.edits.amountCents !== undefined;
+  // A rule can name a hidden transfer payee without touching the edits.
+  // Such a row has a real payee in the budget: the rule resolved it to an
+  // existing payee id. So the three PAYEE-UNCERTAINTY flags — the resolver
+  // could not identify a payee (`unknown-payee`), guessed one
+  // (`fuzzy-payee-match`), or would have created one (`would-create-payee`)
+  // — no longer describe the row that would be sent. The transfer-* flags
+  // are deliberately kept: they warn about the resolver's DETECTION, which
+  // is a separate question from whether the payee is known.
+  const ruledTransfer = opts.isRuledTransfer?.(row) === true;
 
   const kept = flags.filter(flag => {
     switch (flag.kind) {
       case 'unknown-payee':
-        // The user gave the row a payee, so it is not unknown any more.
-        return !userPickedPayee;
+        // The user gave the row a payee, or a rule set its transfer payee,
+        // so it is not unknown any more. Leaving this flag on would HOLD
+        // the row at cautious even though its payee is known.
+        return !userPickedPayee && !ruledTransfer;
 
       case 'fuzzy-payee-match':
-        // The user chose a payee deliberately, so the match is no longer
-        // the resolver's guess.
-        return !userPickedPayee;
+        // The user chose a payee deliberately, or a rule named one, so the
+        // match is no longer the resolver's guess.
+        return !userPickedPayee && !ruledTransfer;
 
       case 'would-create-payee': {
         // The flag says the import will CREATE a payee. It stops being
-        // true only when the user picked a payee the budget already has.
+        // true only when the user picked a payee the budget already has,
+        // or a rule named one that exists (a transfer payee does).
+        if (ruledTransfer) return false;
         if (!userPickedPayee) return true;
         const live = opts.livePayeeNames;
         if (!live) return true;

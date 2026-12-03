@@ -81,6 +81,37 @@ describe('initialTextForMode', () => {
     expect(initialTextForMode('amount', row)).toBe('-120.50');
   });
 
+  it('starts empty for a row whose file amount was unusable', () => {
+    // Such a row carries amountCents 0 plus the hard-block flag. Prefilling
+    // "0.00" would let a confirm clear the block and import a $0 transaction.
+    const row = mkRow({
+      amountCents: 0,
+      flags: [{ kind: 'amount-mismatch', code: 'AMT-MISMATCH-001' }],
+    });
+    expect(initialTextForMode('amount', row)).toBe('');
+    // An empty field is invalid, so the user has to type an amount.
+    expect(parseAmountText(initialTextForMode('amount', row))).toBeNull();
+  });
+
+  it('shows the committed amount for an unusable row once the user edited it', () => {
+    // An explicit edit clears the flag in the gate, including an explicit 0
+    // — that is the user's choice, so it is what the field shows.
+    const row = mkRow({
+      amountCents: 0,
+      flags: [{ kind: 'amount-mismatch', code: 'AMT-MISMATCH-001' }],
+      edits: { amountCents: 0 },
+    });
+    expect(initialTextForMode('amount', row)).toBe('0.00');
+  });
+
+  it('shows the amount for a row carrying only a non-amount flag', () => {
+    const row = mkRow({
+      amountCents: -2500,
+      flags: [{ kind: 'duplicate', code: 'FITID-DUP-001' }],
+    });
+    expect(initialTextForMode('amount', row)).toBe('-25.00');
+  });
+
   it('shows the category name it is given', () => {
     // The row carries ids, not names, so the editor resolves the name.
     expect(

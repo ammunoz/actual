@@ -7,8 +7,11 @@ import type { RuleEntity } from '@actual-app/core/types/models/rule';
 import { configureStore } from '@reduxjs/toolkit';
 import { act, renderHook, waitFor } from '@testing-library/react';
 
-import { useCustomSyncedPref } from './use-custom-synced-pref';
+import { addNotification } from '#notifications/notificationsSlice';
+
+import { useCustomSyncedPref, useIdentityMap } from './use-custom-synced-pref';
 import {
+  editsEqual,
   readVendorMap,
   toReviewRows,
   useImportReview,
@@ -20,6 +23,7 @@ vi.mock('@actual-app/core/platform/client/connection', () => ({
 
 vi.mock('./use-custom-synced-pref', () => ({
   useCustomSyncedPref: vi.fn(),
+  useIdentityMap: vi.fn(),
 }));
 
 vi.mock('./use-import-session', () => ({
@@ -214,9 +218,35 @@ describe('readVendorMap', () => {
   });
 });
 
+describe('editsEqual', () => {
+  it('compares split legs by value, regardless of key order', () => {
+    // The same split can reach the hook with its fields spelled in a
+    // different order. A shallow JSON compare would call that a change,
+    // write a no-op UPDATE and add an undo step that does nothing.
+    const legs = [
+      { categoryId: 'c-1', amountCents: -1500 },
+      { amountCents: -500, categoryId: 'c-2' },
+    ];
+    const sameLegsDifferentKeyOrder = [
+      { amountCents: -1500, categoryId: 'c-1' },
+      { categoryId: 'c-2', amountCents: -500 },
+    ];
+    expect(
+      editsEqual({ splits: legs }, { splits: sameLegsDifferentKeyOrder }),
+    ).toBe(true);
+  });
+
+  it('treats undefined and missing keys alike, but not cleared values', () => {
+    expect(editsEqual({ memo: undefined }, {})).toBe(true);
+    expect(editsEqual({ memo: '' }, {})).toBe(false);
+    expect(editsEqual({}, { memo: 'a note' })).toBe(false);
+  });
+});
+
 describe('useImportReview', () => {
   const sendMock = vi.mocked(send);
   const prefMock = vi.mocked(useCustomSyncedPref);
+  const identityMapMock = vi.mocked(useIdentityMap);
 
   const PAYEES = [
     { id: 'p-1', name: 'Demo Grocery Store', transfer_acct: null },
@@ -253,6 +283,8 @@ describe('useImportReview', () => {
     sendMock.mockReset();
     prefMock.mockReset();
     prefMock.mockReturnValue([undefined, vi.fn()]);
+    identityMapMock.mockReset();
+    identityMapMock.mockReturnValue([new Map(), vi.fn()]);
     sendMock.mockImplementation((async (name: string) => {
       switch (name) {
         case 'payees-get':
@@ -287,7 +319,7 @@ describe('useImportReview', () => {
   });
 
   async function renderReview() {
-    const { wrapper } = testStore();
+    const { wrapper, dispatch } = testStore();
     const view = renderHook(
       () =>
         useImportReview({
@@ -298,7 +330,7 @@ describe('useImportReview', () => {
       { wrapper },
     );
     await waitFor(() => expect(view.result.current.status).toBe('reviewing'));
-    return view;
+    return { ...view, dispatch };
   }
 
   it('parses the file into rows', async () => {
@@ -400,6 +432,35 @@ describe('useImportReview', () => {
       result.current.edit(0, { memo: 'a note' });
     });
 
+    expect(result.current.unsavedWork).toEqual({
+      hasWork: true,
+      decided: 0,
+      edited: 1,
+    });
+  });
+
+  it('reports no work for an edit that leaves the row as it was', async () => {
+    // Confirming an empty memo is an action for the EDITOR (it moves the
+    // chain on), but it is not work the review has to write. Likewise an
+    // edit that sets a field back to the value the row already holds.
+    const { result } = await renderReview();
+
+    act(() => {
+      result.current.edit(0, { memo: '' });
+    });
+    expect(result.current.unsavedWork).toEqual({
+      hasWork: false,
+      decided: 0,
+      edited: 0,
+    });
+    expect(result.current.state?.rows[0].edits).toEqual({});
+
+    act(() => {
+      result.current.edit(0, { memo: 'a note' });
+    });
+    act(() => {
+      result.current.edit(0, { memo: 'a note' });
+    });
     expect(result.current.unsavedWork).toEqual({
       hasWork: true,
       decided: 0,
@@ -520,6 +581,249 @@ describe('useImportReview', () => {
       conditions: [{ op: 'is', field: 'imported_payee', value: 'Demo Vendor' }],
       actions: [{ op: 'set', field: 'payee', value: 'p-new' }],
     });
+  });
+
+  it('updates an existing rule in place, keeping its id and refreshing effects', async () => {
+    // Widening is an explicit UPDATE, not a create: the rule already has
+    // an id and every field but its vendor condition must survive.
+    const existing: RuleEntity = {
+      id: 'rule-1',
+      stage: 'pre',
+      conditionsOp: 'and',
+      conditions: [
+        { op: 'is', field: 'imported_payee', value: 'Demo Vendor 12345' },
+      ],
+      actions: [{ op: 'set', field: 'payee', value: 'p-1' }],
+    };
+    const widened: RuleEntity = {
+      ...existing,
+      conditions: [
+        { op: 'contains', field: 'imported_payee', value: 'Demo Vendor' },
+      ],
+    };
+
+    const methods: string[] = [];
+    let written: unknown;
+    let rulesReads = 0;
+    sendMock.mockImplementation((async (name: string, args: unknown) => {
+      methods.push(name);
+      if (name === 'rule-update') {
+        written = args;
+        return args;
+      }
+      if (name === 'rules-get') {
+        rulesReads++;
+        // Read 1: the review opening. Read 2: the stale check, which must
+        // see the ORIGINAL rule. Read 3+: the refresh after the write.
+        return rulesReads > 2 ? [widened] : [existing];
+      }
+      if (name === 'payees-get') return PAYEES;
+      if (name === 'accounts-get') return ACCOUNTS;
+      if (name === 'get-categories') return CATEGORIES;
+      if (name === 'transactions-parse-file') return PARSED;
+      if (name === 'transactions-import') {
+        return {
+          updatedPreview: [],
+          added: [],
+          updated: [],
+          errors: [],
+          ruledTransactions: [
+            {
+              _previewKey: 'row-1',
+              _appliedRules: [{ id: 'rule-1', fields: ['payee'] }],
+              payee: 'p-1',
+              date: '2026-09-08',
+              amount: -1000,
+            },
+          ],
+        };
+      }
+      if (name === 'query') return { data: [], dependencies: [] };
+      throw new Error(`unexpected send: ${name}`);
+    }) as never);
+
+    const { result } = await renderReview();
+    methods.length = 0;
+
+    let outcome = 'failed';
+    await act(async () => {
+      outcome = await result.current.updateRule(widened, existing);
+    });
+
+    expect(outcome).toBe('created');
+    expect(methods).toContain('rule-update');
+    expect(methods).not.toContain('rule-add');
+    expect(written).toEqual(widened);
+    expect((written as RuleEntity).id).toBe('rule-1');
+    // The review checks the rule is still unchanged, writes, then re-reads
+    // the budget and asks the engine about the rows again, so the widened
+    // rule's effect shows up on the focused row.
+    expect(rulesReads).toBeGreaterThan(2);
+    // The rows are re-resolved, and that asks the engine about the rules
+    // again through the import preview — not through the initial `query`.
+    expect(
+      methods.filter(name => name === 'transactions-import').length,
+    ).toBeGreaterThan(0);
+    await waitFor(() => {
+      expect(result.current.ruleEffects.get('row-1')?.get('payee')).toEqual({
+        field: 'payee',
+        ruleId: 'rule-1',
+        value: 'p-1',
+      });
+    });
+  });
+
+  it('refuses a widen when the rule in the budget has changed', async () => {
+    // Another device (or upstream's editor) changed the rule while the
+    // review was open. Widening must not overwrite that change with a
+    // stale idea of what the rule said.
+    const original: RuleEntity = {
+      id: 'rule-1',
+      stage: 'pre',
+      conditionsOp: 'and',
+      conditions: [
+        { op: 'is', field: 'imported_payee', value: 'Demo Vendor 12345' },
+      ],
+      actions: [{ op: 'set', field: 'payee', value: 'p-1' }],
+    };
+    const changed: RuleEntity = {
+      ...original,
+      actions: [{ op: 'set', field: 'payee', value: 'p-2' }],
+    };
+    const widened: RuleEntity = {
+      ...original,
+      conditions: [
+        { op: 'contains', field: 'imported_payee', value: 'Demo Vendor' },
+      ],
+    };
+
+    const methods: string[] = [];
+    sendMock.mockImplementation((async (name: string, args: unknown) => {
+      methods.push(name);
+      if (name === 'rule-update') return args;
+      if (name === 'rules-get') return [changed];
+      if (name === 'payees-get') return PAYEES;
+      if (name === 'accounts-get') return ACCOUNTS;
+      if (name === 'get-categories') return CATEGORIES;
+      if (name === 'transactions-parse-file') return PARSED;
+      if (name === 'transactions-import') {
+        return { updatedPreview: [], added: [], updated: [], errors: [] };
+      }
+      if (name === 'query') return { data: [], dependencies: [] };
+      throw new Error(`unexpected send: ${name}`);
+    }) as never);
+
+    const { result } = await renderReview();
+    methods.length = 0;
+
+    let outcome = 'created';
+    await act(async () => {
+      outcome = await result.current.updateRule(widened, original);
+    });
+
+    expect(outcome).toBe('stale-rule');
+    expect(methods).not.toContain('rule-update');
+    expect(methods).not.toContain('rule-add');
+  });
+
+  it('refuses a widen when the rule in the budget changed stage', async () => {
+    // The stage is part of the rule's identity: a rule moved from `pre`
+    // to `post` is a different rule, even with the same condition/action.
+    const original: RuleEntity = {
+      id: 'rule-1',
+      stage: 'pre',
+      conditionsOp: 'and',
+      conditions: [
+        { op: 'is', field: 'imported_payee', value: 'Demo Vendor 12345' },
+      ],
+      actions: [{ op: 'set', field: 'payee', value: 'p-1' }],
+    };
+    const widened: RuleEntity = {
+      ...original,
+      conditions: [
+        { op: 'contains', field: 'imported_payee', value: 'Demo Vendor' },
+      ],
+    };
+
+    const methods: string[] = [];
+    sendMock.mockImplementation((async (name: string, args: unknown) => {
+      methods.push(name);
+      if (name === 'rule-update') return args;
+      if (name === 'rules-get') return [{ ...original, stage: 'post' }];
+      if (name === 'payees-get') return PAYEES;
+      if (name === 'accounts-get') return ACCOUNTS;
+      if (name === 'get-categories') return CATEGORIES;
+      if (name === 'transactions-parse-file') return PARSED;
+      if (name === 'transactions-import') {
+        return { updatedPreview: [], added: [], updated: [], errors: [] };
+      }
+      if (name === 'query') return { data: [], dependencies: [] };
+      throw new Error(`unexpected send: ${name}`);
+    }) as never);
+
+    const { result } = await renderReview();
+    methods.length = 0;
+
+    let outcome = 'created';
+    await act(async () => {
+      outcome = await result.current.updateRule(widened, original);
+    });
+
+    expect(outcome).toBe('stale-rule');
+    expect(methods).not.toContain('rule-update');
+  });
+
+  it('reports a failed read as a failure, not a stale rule', async () => {
+    // A rules-get error says nothing about whether the rule changed. The
+    // user must hear "could not be created", not "the rule changed".
+    const original: RuleEntity = {
+      id: 'rule-1',
+      stage: 'pre',
+      conditionsOp: 'and',
+      conditions: [
+        { op: 'is', field: 'imported_payee', value: 'Demo Vendor 12345' },
+      ],
+      actions: [{ op: 'set', field: 'payee', value: 'p-1' }],
+    };
+    const widened: RuleEntity = {
+      ...original,
+      conditions: [
+        { op: 'contains', field: 'imported_payee', value: 'Demo Vendor' },
+      ],
+    };
+
+    const methods: string[] = [];
+    let rulesReads = 0;
+    sendMock.mockImplementation((async (name: string, args: unknown) => {
+      methods.push(name);
+      if (name === 'rules-get') {
+        rulesReads++;
+        // Read 1 is the review opening. The stale check's read fails.
+        if (rulesReads > 1) throw new Error('the budget is gone');
+        return RULES;
+      }
+      if (name === 'rule-update') return args;
+      if (name === 'payees-get') return PAYEES;
+      if (name === 'accounts-get') return ACCOUNTS;
+      if (name === 'get-categories') return CATEGORIES;
+      if (name === 'transactions-parse-file') return PARSED;
+      if (name === 'transactions-import') {
+        return { updatedPreview: [], added: [], updated: [], errors: [] };
+      }
+      if (name === 'query') return { data: [], dependencies: [] };
+      throw new Error(`unexpected send: ${name}`);
+    }) as never);
+
+    const { result } = await renderReview();
+    methods.length = 0;
+
+    let outcome = 'created';
+    await act(async () => {
+      outcome = await result.current.updateRule(widened, original);
+    });
+
+    expect(outcome).toBe('failed');
+    expect(methods).not.toContain('rule-update');
   });
 
   it('does not write a rule that already says the same thing', async () => {
@@ -784,6 +1088,7 @@ describe('useImportReview', () => {
           {
             account: { $oneof: ['a-1'] },
             imported_id: { $oneof: ['FITID-1', 'FITID-2'] },
+            is_child: false,
           },
         ],
       }),
@@ -1045,6 +1350,201 @@ describe('useImportReview', () => {
     );
   });
 
+  it('does not re-resolve a picked-up review when the vendor map arrives late', async () => {
+    // A map that arrives after a saved review was picked up must not
+    // re-resolve the rows the user already approved.
+    let mapRaw: string | undefined;
+    prefMock.mockImplementation(() => [mapRaw, vi.fn()]);
+
+    const { wrapper } = testStore();
+    const view = renderHook(
+      () =>
+        useImportReview({
+          accountId: 'a-1',
+          filename: '/tmp/demo.ofx',
+          session: SAVED_SESSION,
+          onImported: vi.fn(),
+        }),
+      { wrapper },
+    );
+    await waitFor(() => expect(view.result.current.status).toBe('reviewing'));
+    const before = view.result.current.state?.rows;
+    expect(before?.[0].matchedPayeeId).toBe('p-2');
+
+    mapRaw = JSON.stringify({
+      v: 1,
+      updatedAt: '2026-09-07T13:00:00.000Z',
+      entries: { 'Demo Vendor': 'p-1' },
+    });
+    await act(async () => {
+      view.rerender();
+    });
+
+    // The map was noted, but the approved payee and flags did not move.
+    expect(view.result.current.state?.rows).toEqual(before);
+  });
+
+  it('re-resolves a fresh review after a rule is written', async () => {
+    // A fresh review starts from the file, so after a rule write its rows
+    // ARE resolved again against the budget as it now stands.
+    const { result } = await renderReview();
+    expect(result.current.state?.rows[0].matchedPayeeId).toBe('p-2');
+
+    sendMock.mockImplementation((async (name: string) => {
+      switch (name) {
+        case 'payees-get':
+          // The rule renamed the payee the row used to resolve to.
+          return [{ id: 'p-1', name: 'Demo Vendor', transfer_acct: null }];
+        case 'accounts-get':
+          return ACCOUNTS;
+        case 'rules-get':
+          return RULES;
+        case 'get-categories':
+          return CATEGORIES;
+        case 'rule-add':
+          return { id: 'rule-new' };
+        case 'query':
+          return { data: [], dependencies: [] };
+        case 'transactions-import':
+          return {
+            updatedPreview: [],
+            added: [],
+            updated: [],
+            errors: [],
+          };
+        default:
+          throw new Error(`unexpected send: ${name}`);
+      }
+    }) as never);
+
+    let outcome = 'failed';
+    await act(async () => {
+      outcome = await result.current.createRule({
+        stage: 'pre',
+        conditionsOp: 'and',
+        conditions: [
+          { op: 'is', field: 'imported_payee', value: 'Demo Other' },
+        ],
+        actions: [{ op: 'set', field: 'payee', value: 'p-1' }],
+      });
+    });
+
+    expect(outcome).toBe('created');
+    // The row moved to the payee that is in the budget NOW.
+    expect(result.current.state?.rows[0].matchedPayeeId).toBe('p-1');
+  });
+
+  it('does not re-resolve a picked-up review when a rule is written', async () => {
+    // A rule write re-reads the payees and refreshes the rule effects. In
+    // a resumed review that must not resolve the approved rows again:
+    // re-resolution would re-run the vendor map and the file flags, and
+    // silently change what the user agreed to.
+    const setPref = vi.fn();
+    prefMock.mockImplementation(() => [
+      JSON.stringify({
+        v: 1,
+        updatedAt: '2026-09-07T12:00:00.000Z',
+        // This map would resolve the row to p-1 if it were re-resolved.
+        entries: { 'Demo Vendor': 'p-1' },
+      }),
+      setPref,
+    ]);
+    sendMock.mockImplementation((async (name: string) => {
+      switch (name) {
+        case 'payees-get':
+          return PAYEES;
+        case 'accounts-get':
+          return ACCOUNTS;
+        case 'rules-get':
+          return RULES;
+        case 'get-categories':
+          return CATEGORIES;
+        case 'rule-add':
+          return { id: 'rule-new' };
+        case 'query':
+          return { data: [], dependencies: [] };
+        case 'transactions-import':
+          return {
+            updatedPreview: [],
+            added: [],
+            updated: [],
+            errors: [],
+            // The engine says the new rule controls row 1.
+            ruledTransactions: [
+              {
+                _previewKey: 'row-1',
+                _appliedRules: [{ id: 'rule-new', fields: ['category'] }],
+                category: 'c-1',
+                date: '2026-09-08',
+                amount: -1000,
+              },
+            ],
+          };
+        default:
+          throw new Error(`unexpected send: ${name}`);
+      }
+    }) as never);
+
+    const saved = {
+      ...SAVED_SESSION,
+      rows: SAVED_SESSION.rows.map((row, index) =>
+        index === 0
+          ? {
+              ...row,
+              // A flag that re-raising the file flags would drop.
+              flags: [
+                { kind: 'duplicate' as const, code: 'FITID-DUP-001' as const },
+              ],
+            }
+          : row,
+      ),
+    };
+    const { wrapper } = testStore();
+    const view = renderHook(
+      () =>
+        useImportReview({
+          accountId: 'a-1',
+          filename: '/tmp/demo.ofx',
+          session: saved,
+          onImported: vi.fn(),
+        }),
+      { wrapper },
+    );
+    await waitFor(() => expect(view.result.current.status).toBe('reviewing'));
+    const before = view.result.current.state?.rows;
+    expect(before?.[0].matchedPayeeId).toBe('p-2');
+
+    sendMock.mockClear();
+    let outcome = 'failed';
+    await act(async () => {
+      outcome = await view.result.current.createRule({
+        stage: 'pre',
+        conditionsOp: 'and',
+        conditions: [
+          { op: 'is', field: 'imported_payee', value: 'Demo Other' },
+        ],
+        actions: [{ op: 'set', field: 'payee', value: 'p-1' }],
+      });
+    });
+
+    expect(outcome).toBe('created');
+    // The approved payee and flags are exactly as they were on resume.
+    expect(view.result.current.state?.rows).toEqual(before);
+    // The rule still asked the engine what it does to every row.
+    const previews = sendMock.mock.calls.filter(
+      call => call[0] === 'transactions-import' && call[1]?.isPreview === true,
+    );
+    expect(previews).toHaveLength(1);
+    // And the refresh landed: row 1 carries the new rule's effect, while
+    // the approved row 0 was left completely alone.
+    await waitFor(() =>
+      expect(
+        view.result.current.ruleEffects.get('row-1')?.get('category')?.value,
+      ).toBe('c-1'),
+    );
+    expect(view.result.current.ruleEffects.has('row-0')).toBe(false);
+  });
+
   it('undoes a bulk accept in ONE step', async () => {
     // A bulk action is one change, so it is one undo — not one undo per
     // row.
@@ -1116,6 +1616,465 @@ describe('useImportReview', () => {
         id: 'txn-1',
         notes: 'a note from the review',
       }),
+    );
+  });
+
+  it('applies only the FIRST edited row of a duplicated FITID and warns about the rest', async () => {
+    // Both rows carry the same FITID as a transaction already in the
+    // budget. Neither is matched at parse time (an ambiguous FITID is left
+    // to the ordinary import, where the edits would be silently lost).
+    // On apply, the first edited row may update the transaction directly;
+    // the second keeps the ordinary path and is reported afterwards.
+    const duplicateParsed = {
+      transactions: [
+        {
+          imported_id: 'SAME',
+          date: '2026-09-07',
+          amount: -25,
+          imported_payee: 'Demo Vendor',
+        },
+        {
+          imported_id: 'SAME',
+          date: '2026-09-07',
+          amount: -30,
+          imported_payee: 'Demo Other',
+        },
+      ],
+      errors: [],
+    };
+    sendMock.mockImplementation((async (name: string) => {
+      switch (name) {
+        case 'payees-get':
+          return PAYEES;
+        case 'accounts-get':
+          return ACCOUNTS;
+        case 'rules-get':
+          return RULES;
+        case 'get-categories':
+          return CATEGORIES;
+        case 'transactions-parse-file':
+          return duplicateParsed;
+        case 'query':
+          return {
+            data: [{ id: 'txn-1', imported_id: 'SAME', account: 'a-1' }],
+            dependencies: [],
+          };
+        case 'transaction-update':
+          return {};
+        case 'transactions-import':
+          return {
+            updatedPreview: [],
+            added: [{ id: 'trx-new' }],
+            updated: [],
+            errors: [],
+          };
+        default:
+          throw new Error(`unexpected send: ${name}`);
+      }
+    }) as never);
+
+    const { result, dispatch } = await renderReview();
+    // An ambiguous FITID is not matched at review time.
+    expect(result.current.isAlreadyImported('row-0')).toBe(false);
+
+    act(() => {
+      result.current.edit(0, { memo: 'the edit that lands' });
+      result.current.edit(1, { memo: 'the edit that is lost' });
+    });
+
+    let applied: boolean | undefined;
+    await act(async () => {
+      applied = await result.current.apply();
+    });
+
+    expect(applied).toBe(true);
+    // Only the first edited row became a direct UPDATE. The second stayed
+    // on the import path (skipped by the gate), so its edit could not land.
+    const updates = sendMock.mock.calls.filter(
+      call => call[0] === 'transaction-update',
+    );
+    expect(updates).toHaveLength(1);
+    expect(updates[0][1]).toEqual(
+      expect.objectContaining({
+        id: 'txn-1',
+        notes: 'the edit that lands',
+      }),
+    );
+    // The review page navigates away on success, so the warning goes out
+    // as an app notification that survives the navigation.
+    expect(dispatch).toHaveBeenCalledWith(
+      addNotification({
+        notification: {
+          type: 'warning',
+          message:
+            'One edited row shares a transaction id with another row and was not applied',
+        },
+      }),
+    );
+  });
+
+  it('chooses no duplicate when every edited row is held, so nothing is written', async () => {
+    // The duplicate bypass is narrow: it lets the duplicate flag through
+    // and nothing else. An unknown payee is a hard block at cautious, so
+    // neither row is eligible, no duplicate is chosen at all, and neither
+    // the reconciliation path nor the direct-update path may write.
+    const duplicateParsed = {
+      transactions: [
+        {
+          imported_id: 'SAME',
+          date: '2026-09-07',
+          amount: -25,
+          imported_payee: '',
+        },
+        {
+          imported_id: 'SAME',
+          date: '2026-09-07',
+          amount: -30,
+          imported_payee: '',
+        },
+      ],
+      errors: [],
+    };
+    sendMock.mockImplementation((async (name: string, payload?: unknown) => {
+      switch (name) {
+        case 'payees-get':
+          return PAYEES;
+        case 'accounts-get':
+          return ACCOUNTS;
+        case 'rules-get':
+          return RULES;
+        case 'get-categories':
+          return CATEGORIES;
+        case 'transactions-parse-file':
+          return duplicateParsed;
+        case 'query': {
+          const opts = (payload as { tableOptions?: { splits?: string } })
+            .tableOptions;
+          if (opts?.splits === 'grouped') {
+            return {
+              data: [
+                {
+                  id: 'txn-1',
+                  account: 'a-1',
+                  date: '2026-09-07',
+                  amount: -2500,
+                  payee: 'p-2',
+                  is_parent: true,
+                  imported_id: 'SAME',
+                  subtransactions: [],
+                },
+              ],
+              dependencies: [],
+            };
+          }
+          return {
+            data: [{ id: 'txn-1', imported_id: 'SAME', account: 'a-1' }],
+            dependencies: [],
+          };
+        }
+        case 'transactions-batch-update':
+          return { added: [], updated: [], deleted: [] };
+        case 'transaction-update':
+          return {};
+        case 'transactions-import':
+          return {
+            updatedPreview: [],
+            added: [],
+            updated: [],
+            errors: [],
+          };
+        default:
+          throw new Error(`unexpected send: ${name}`);
+      }
+    }) as never);
+
+    const { result } = await renderReview();
+    expect(
+      result.current.evaluations
+        .get('row-0')
+        ?.flags.some(flag => flag.kind === 'unknown-payee'),
+    ).toBe(true);
+
+    act(() => {
+      result.current.edit(0, {
+        splits: [
+          { amountCents: -1500, categoryId: 'c-1' },
+          { amountCents: -1000, categoryId: 'c-1' },
+        ],
+      });
+      result.current.edit(1, { memo: 'another edit' });
+    });
+
+    let applied: boolean | undefined;
+    await act(async () => {
+      applied = await result.current.apply();
+    });
+
+    expect(applied).toBe(false);
+    // Neither path wrote the held row: no split reconciliation and no
+    // direct transaction update.
+    expect(sendMock).not.toHaveBeenCalledWith(
+      'transactions-batch-update',
+      expect.anything(),
+    );
+    expect(sendMock).not.toHaveBeenCalledWith(
+      'transaction-update',
+      expect.anything(),
+    );
+  });
+
+  it('applies a later edited duplicate when the first one was dropped', async () => {
+    const duplicateParsed = {
+      transactions: [
+        {
+          imported_id: 'SAME',
+          date: '2026-09-07',
+          amount: -25,
+          imported_payee: 'Demo Vendor',
+        },
+        {
+          imported_id: 'SAME',
+          date: '2026-09-07',
+          amount: -30,
+          imported_payee: 'Demo Other',
+        },
+      ],
+      errors: [],
+    };
+    sendMock.mockImplementation((async (name: string) => {
+      switch (name) {
+        case 'payees-get':
+          return PAYEES;
+        case 'accounts-get':
+          return ACCOUNTS;
+        case 'rules-get':
+          return RULES;
+        case 'get-categories':
+          return CATEGORIES;
+        case 'transactions-parse-file':
+          return duplicateParsed;
+        case 'query':
+          return {
+            data: [{ id: 'txn-1', imported_id: 'SAME', account: 'a-1' }],
+            dependencies: [],
+          };
+        case 'transaction-update':
+          return {};
+        case 'transactions-import':
+          return {
+            updatedPreview: [],
+            added: [{ id: 'trx-new' }],
+            updated: [],
+            errors: [],
+          };
+        default:
+          throw new Error(`unexpected send: ${name}`);
+      }
+    }) as never);
+
+    const { result, dispatch } = await renderReview();
+    act(() => {
+      result.current.edit(0, { memo: 'a dropped edit' });
+      result.current.decide(0, 'drop');
+      result.current.edit(1, { memo: 'the edit that lands' });
+    });
+
+    await act(async () => {
+      await result.current.apply();
+    });
+
+    const updates = sendMock.mock.calls.filter(
+      call => call[0] === 'transaction-update',
+    );
+    expect(updates).toHaveLength(1);
+    expect(updates[0][1]).toEqual(
+      expect.objectContaining({ id: 'txn-1', notes: 'the edit that lands' }),
+    );
+    // The dropped row has no edit to lose, so it is not warned about.
+    expect(dispatch).not.toHaveBeenCalledWith(
+      addNotification({
+        notification: { type: 'warning', message: expect.any(String) },
+      }),
+    );
+  });
+
+  it('warns about a held first row even when a later duplicate was applied', async () => {
+    const duplicateParsed = {
+      transactions: [
+        {
+          imported_id: 'SAME',
+          date: '2026-09-07',
+          amount: -25,
+          // No vendor string: `unknown-payee` blocks this row at cautious.
+          imported_payee: '',
+        },
+        {
+          imported_id: 'SAME',
+          date: '2026-09-07',
+          amount: -30,
+          imported_payee: 'Demo Vendor',
+        },
+      ],
+      errors: [],
+    };
+    sendMock.mockImplementation((async (name: string) => {
+      switch (name) {
+        case 'payees-get':
+          return PAYEES;
+        case 'accounts-get':
+          return ACCOUNTS;
+        case 'rules-get':
+          return RULES;
+        case 'get-categories':
+          return CATEGORIES;
+        case 'transactions-parse-file':
+          return duplicateParsed;
+        case 'query':
+          return {
+            data: [{ id: 'txn-1', imported_id: 'SAME', account: 'a-1' }],
+            dependencies: [],
+          };
+        case 'transaction-update':
+          return {};
+        case 'transactions-import':
+          return {
+            updatedPreview: [],
+            added: [{ id: 'trx-new' }],
+            updated: [],
+            errors: [],
+          };
+        default:
+          throw new Error(`unexpected send: ${name}`);
+      }
+    }) as never);
+
+    const { result, dispatch } = await renderReview();
+    act(() => {
+      result.current.edit(0, { memo: 'held edit' });
+      result.current.edit(1, { memo: 'applied edit' });
+    });
+
+    await act(async () => {
+      await result.current.apply();
+    });
+
+    const updates = sendMock.mock.calls.filter(
+      call => call[0] === 'transaction-update',
+    );
+    expect(updates).toHaveLength(1);
+    expect(updates[0][1]).toEqual(
+      expect.objectContaining({ id: 'txn-1', notes: 'applied edit' }),
+    );
+    expect(dispatch).toHaveBeenCalledWith(
+      addNotification({
+        notification: {
+          type: 'warning',
+          message:
+            'One edited row shares a transaction id with another row and was not applied',
+        },
+      }),
+    );
+  });
+
+  it('sends no warning notification when no edited row was skipped', async () => {
+    sendMock.mockImplementation((async (name: string) => {
+      switch (name) {
+        case 'payees-get':
+          return PAYEES;
+        case 'accounts-get':
+          return ACCOUNTS;
+        case 'rules-get':
+          return RULES;
+        case 'get-categories':
+          return CATEGORIES;
+        case 'transactions-parse-file':
+          return PARSED;
+        case 'query':
+          return {
+            data: [{ id: 'txn-1', imported_id: 'FITID-1', account: 'a-1' }],
+            dependencies: [],
+          };
+        case 'transaction-update':
+          return {};
+        case 'transactions-import':
+          return {
+            updatedPreview: [],
+            added: [{ id: 'trx-new' }],
+            updated: [],
+            errors: [],
+          };
+        default:
+          throw new Error(`unexpected send: ${name}`);
+      }
+    }) as never);
+
+    const { result, dispatch } = await renderReview();
+    act(() => {
+      result.current.edit(0, { memo: 'a note' });
+    });
+    await act(async () => {
+      await result.current.apply();
+    });
+    expect(dispatch).not.toHaveBeenCalledWith(
+      addNotification({
+        notification: { type: 'warning', message: expect.any(String) },
+      }),
+    );
+  });
+
+  it('does not update an already-imported row for a no-op memo edit', async () => {
+    // Confirming an empty memo moves the editor on, but the row is
+    // already in the budget: writing an UPDATE for it would be a no-op
+    // write that claims the user changed something.
+    sendMock.mockImplementation((async (name: string) => {
+      switch (name) {
+        case 'payees-get':
+          return PAYEES;
+        case 'accounts-get':
+          return ACCOUNTS;
+        case 'rules-get':
+          return RULES;
+        case 'get-categories':
+          return CATEGORIES;
+        case 'transactions-parse-file':
+          return PARSED;
+        case 'query':
+          return {
+            data: [{ id: 'txn-1', imported_id: 'FITID-1', account: 'a-1' }],
+            dependencies: [],
+          };
+        case 'transaction-update':
+          return {};
+        case 'transactions-import':
+          return {
+            updatedPreview: [],
+            added: [],
+            updated: [],
+            errors: [],
+          };
+        default:
+          throw new Error(`unexpected send: ${name}`);
+      }
+    }) as never);
+
+    const { result } = await renderReview();
+
+    act(() => {
+      result.current.edit(0, { memo: '' });
+    });
+    expect(result.current.unsavedWork.edited).toBe(0);
+
+    let applied: boolean | undefined;
+    await act(async () => {
+      applied = await result.current.apply();
+    });
+
+    // With nothing to change, the review says so rather than writing a
+    // no-op UPDATE to a transaction that is already in the budget.
+    expect(applied).toBe(false);
+    expect(sendMock).not.toHaveBeenCalledWith(
+      'transaction-update',
+      expect.anything(),
     );
   });
 
@@ -1458,6 +2417,30 @@ describe('useImportReview', () => {
     expect(result.current.state?.rows[0].edits.payeeCanonical).toBeUndefined();
   });
 
+  it('does not add an undo step for an edit that changes nothing', async () => {
+    // A no-op commit (confirming an empty memo) is an action for the
+    // editor, but it must not leave an undo step that appears to do
+    // nothing when the user presses undo.
+    const { result } = await renderReview();
+
+    act(() => {
+      result.current.edit(0, { payeeCanonical: 'Demo Grocery Store' });
+    });
+    act(() => {
+      result.current.edit(0, { payeeCanonical: 'Demo Grocery Store' });
+    });
+    act(() => {
+      result.current.edit(0, { memo: '' });
+    });
+
+    act(() => {
+      result.current.undo();
+    });
+    // The one undo takes back the REAL edit, not the last no-op.
+    expect(result.current.state?.rows[0].edits.payeeCanonical).toBeUndefined();
+    expect(result.current.unsavedWork.hasWork).toBe(false);
+  });
+
   it('undoes a decision', async () => {
     const { result } = await renderReview();
 
@@ -1650,6 +2633,41 @@ describe('useImportReview', () => {
     expect(written.entries['Demo Vendor']).toBe('p-1');
   });
 
+  it('keeps a confirmed payee through a no-op re-confirmation', async () => {
+    // Confirming a highlighted resolver match is a real edit: `withPayee`
+    // adds `transferAccountId: ''`, so the first confirmation teaches the
+    // vendor map. Re-confirming the same pick is a no-op for the review's
+    // state, and must not erase or duplicate that choice.
+    const setPref = vi.fn();
+    prefMock.mockReturnValue([undefined, setPref]);
+
+    const { result } = await renderReview();
+    act(() => {
+      result.current.edit(
+        0,
+        { payeeCanonical: 'Demo Grocery Store', transferAccountId: '' },
+        { chosenPayeeId: 'p-1' },
+      );
+    });
+    act(() => {
+      result.current.edit(
+        0,
+        { payeeCanonical: 'Demo Grocery Store', transferAccountId: '' },
+        { chosenPayeeId: 'p-1' },
+      );
+    });
+    expect(result.current.unsavedWork.edited).toBe(1);
+
+    await act(async () => {
+      await result.current.apply();
+    });
+
+    expect(setPref).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(setPref.mock.calls[0][0]).entries['Demo Vendor']).toBe(
+      'p-1',
+    );
+  });
+
   it('does not write a vendor map entry for a payee whose name is the raw name', async () => {
     // The map maps a VENDOR string to a payee. A payee that already has
     // the name does not need an entry: the resolver finds it by itself.
@@ -1761,5 +2779,370 @@ describe('useImportReview', () => {
     });
 
     expect(setPref).not.toHaveBeenCalled();
+  });
+
+  it('does not import twice when apply succeeds and is pressed again', async () => {
+    // A changing apply navigates away. A second Ctrl+S in the gap before the
+    // navigation must not re-run the import on the same rows: a row without
+    // a FITID has no dedup key to protect it from being added twice.
+    const { result } = await renderReview();
+
+    let first: boolean | undefined;
+    let second: boolean | undefined;
+    await act(async () => {
+      first = await result.current.apply();
+      second = await result.current.apply();
+    });
+
+    expect(first).toBe(true);
+    expect(second).toBe(false);
+    const imports = sendMock.mock.calls.filter(
+      call => call[0] === 'transactions-import' && call[1]?.isPreview === false,
+    );
+    expect(imports).toHaveLength(1);
+  });
+
+  it('allows a retry after an apply fails', async () => {
+    // A failure must RELEASE the reentrancy guard: the user has to be able
+    // to press Import again after a transient server error.
+    let failOnce = true;
+    sendMock.mockImplementation((async (name: string, args: unknown) => {
+      switch (name) {
+        case 'payees-get':
+          return PAYEES;
+        case 'accounts-get':
+          return ACCOUNTS;
+        case 'rules-get':
+          return RULES;
+        case 'get-categories':
+          return CATEGORIES;
+        case 'transactions-parse-file':
+          return PARSED;
+        case 'query':
+          return { data: [], dependencies: [] };
+        case 'transactions-import': {
+          if ((args as { isPreview?: boolean })?.isPreview === false) {
+            if (failOnce) {
+              failOnce = false;
+              throw new Error('server unavailable');
+            }
+            return {
+              updatedPreview: [],
+              added: [{ id: 'trx-1' }],
+              updated: [],
+              errors: [],
+            };
+          }
+          return { updatedPreview: [], added: [], updated: [], errors: [] };
+        }
+        default:
+          throw new Error(`unexpected send: ${name}`);
+      }
+    }) as never);
+
+    const { result } = await renderReview();
+
+    let first: boolean | undefined;
+    let second: boolean | undefined;
+    await act(async () => {
+      first = await result.current.apply();
+    });
+    await act(async () => {
+      second = await result.current.apply();
+    });
+
+    expect(first).toBe(false);
+    expect(second).toBe(true);
+    const imports = sendMock.mock.calls.filter(
+      call => call[0] === 'transactions-import' && call[1]?.isPreview === false,
+    );
+    expect(imports).toHaveLength(2);
+  });
+
+  it('uses refreshed rule effects when apply follows an edit immediately', async () => {
+    // `edit` refreshes the effects fire-and-forget. A keypress in the same
+    // tick must still import the RULE's value for the controlled field, not
+    // the value the apply closure captured before the refresh answered.
+    const { result } = await renderReview();
+    const key = result.current.state?.rows[0].previewKey;
+    expect(key).toBeDefined();
+
+    let ruleFired = false;
+    sendMock.mockImplementation((async (name: string, args: unknown) => {
+      switch (name) {
+        case 'payees-get':
+          return PAYEES;
+        case 'accounts-get':
+          return ACCOUNTS;
+        case 'rules-get':
+          return RULES;
+        case 'get-categories':
+          return CATEGORIES;
+        case 'transactions-parse-file':
+          return PARSED;
+        case 'query':
+          return { data: [], dependencies: [] };
+        case 'transactions-import': {
+          if ((args as { isPreview?: boolean })?.isPreview === true) {
+            return {
+              updatedPreview: [],
+              added: [],
+              updated: [],
+              errors: [],
+              ruledTransactions: ruleFired
+                ? [
+                    {
+                      _previewKey: key,
+                      _appliedRules: [{ id: 'rule-1', fields: ['category'] }],
+                      category: 'c-1',
+                      date: '2026-09-07',
+                      amount: -2500,
+                    },
+                  ]
+                : [],
+            };
+          }
+          return {
+            updatedPreview: [],
+            added: [{ id: 'trx-1' }],
+            updated: [],
+            errors: [],
+          };
+        }
+        default:
+          throw new Error(`unexpected send: ${name}`);
+      }
+    }) as never);
+
+    ruleFired = true;
+    await act(async () => {
+      result.current.edit(0, { memo: 'edited just before applying' });
+      await result.current.apply();
+    });
+
+    const imports = sendMock.mock.calls.filter(
+      call => call[0] === 'transactions-import' && call[1]?.isPreview === false,
+    );
+    expect(imports).toHaveLength(1);
+    const transactions = imports[0][1]?.transactions as {
+      category?: string;
+      notes?: string;
+    }[];
+    expect(transactions[0].category).toBe('c-1');
+    // The edit itself must be in the payload too. `apply` reads the state
+    // ref, not the state its closure captured before the keypress.
+    expect(transactions[0].notes).toBe('edited just before applying');
+  });
+
+  it('applies only the newest answer when the same row is refreshed twice', async () => {
+    // Two edits in one tick kick off two effects requests for the same row.
+    // The first is superseded before its work starts: it must not spend a
+    // network call, and only the second answer may change the effects.
+    const { result } = await renderReview();
+    const key = result.current.state?.rows[0].previewKey;
+    expect(key).toBeDefined();
+
+    sendMock.mockImplementation((async (name: string, args: unknown) => {
+      switch (name) {
+        case 'payees-get':
+          return PAYEES;
+        case 'accounts-get':
+          return ACCOUNTS;
+        case 'rules-get':
+          return RULES;
+        case 'get-categories':
+          return CATEGORIES;
+        case 'transactions-parse-file':
+          return PARSED;
+        case 'query':
+          return { data: [], dependencies: [] };
+        case 'transactions-import': {
+          if ((args as { isPreview?: boolean })?.isPreview === true) {
+            const transactions = (
+              args as { transactions?: { notes?: string }[] }
+            ).transactions;
+            // The first edit's answer is deliberately DIFFERENT, so a
+            // stale answer landing would be visible in the effects.
+            const category =
+              transactions?.[0]?.notes === 'second edit' ? 'c-new' : 'c-old';
+            return {
+              updatedPreview: [],
+              added: [],
+              updated: [],
+              errors: [],
+              ruledTransactions: [
+                {
+                  _previewKey: key,
+                  _appliedRules: [{ id: 'rule-1', fields: ['category'] }],
+                  category,
+                  date: '2026-09-07',
+                  amount: -2500,
+                },
+              ],
+            };
+          }
+          return {
+            updatedPreview: [],
+            added: [{ id: 'trx-1' }],
+            updated: [],
+            errors: [],
+          };
+        }
+        default:
+          throw new Error(`unexpected send: ${name}`);
+      }
+    }) as never);
+
+    sendMock.mockClear();
+    act(() => {
+      result.current.edit(0, { memo: 'first edit' });
+      result.current.edit(0, { memo: 'second edit' });
+    });
+
+    await waitFor(() =>
+      expect(result.current.ruleEffects.get(key!)?.get('category')?.value).toBe(
+        'c-new',
+      ),
+    );
+
+    const previews = sendMock.mock.calls.filter(
+      call => call[0] === 'transactions-import' && call[1]?.isPreview === true,
+    );
+    // The superseded request skipped its network call entirely.
+    expect(previews).toHaveLength(1);
+  });
+
+  it('records only the file identities and preserves unrelated ones', async () => {
+    const otherEntry = {
+      accountId: 'a-2',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+      hits: 1,
+      lastN: [{ accountId: 'a-2', at: '2026-01-01T00:00:00.000Z' }],
+    };
+    const setIdentityMap = vi.fn();
+    identityMapMock.mockReturnValue([
+      new Map([['OTHER-BANK|ACC', otherEntry]]),
+      setIdentityMap,
+    ]);
+    // The parsed file carries one identity. Keep the rest of the fixture's
+    // `send` behaviour intact by capturing the implementation set in
+    // `beforeEach` before overriding it.
+    const base = sendMock.getMockImplementation() as
+      | ((name: string, ...args: unknown[]) => unknown)
+      | undefined;
+    sendMock.mockImplementation((async (name: string, ...args: unknown[]) => {
+      if (name === 'transactions-parse-file') {
+        return { ...PARSED, ofxIdentities: ['BANK|ACC'] };
+      }
+      return base?.(name, ...args);
+    }) as never);
+
+    const { result } = await renderReview();
+    expect(setIdentityMap).not.toHaveBeenCalled();
+
+    // Apply through the normal path, which writes the identity map after a
+    // successful import.
+    await act(async () => {
+      await result.current.apply();
+    });
+
+    expect(setIdentityMap).toHaveBeenCalledTimes(1);
+    const written = setIdentityMap.mock.calls[0][0] as Map<
+      string,
+      typeof otherEntry & { hits: number }
+    >;
+    expect([...written.keys()].sort()).toEqual(['BANK|ACC', 'OTHER-BANK|ACC']);
+    expect(written.get('OTHER-BANK|ACC')).toEqual(otherEntry);
+    expect(written.get('BANK|ACC')?.accountId).toBe('a-1');
+    expect(written.get('BANK|ACC')?.hits).toBe(1);
+  });
+
+  it('does not prune entries when the account list has not loaded', async () => {
+    const otherEntry = {
+      accountId: 'a-deleted',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+      hits: 1,
+      lastN: [{ accountId: 'a-deleted', at: '2026-01-01T00:00:00.000Z' }],
+    };
+    const setIdentityMap = vi.fn();
+    identityMapMock.mockReturnValue([
+      new Map([['OTHER', otherEntry]]),
+      setIdentityMap,
+    ]);
+    const base = sendMock.getMockImplementation() as
+      | ((name: string, ...args: unknown[]) => unknown)
+      | undefined;
+    sendMock.mockImplementation((async (name: string, ...args: unknown[]) => {
+      if (name === 'transactions-parse-file') {
+        return { ...PARSED, ofxIdentities: ['BANK|ACC'] };
+      }
+      if (name === 'accounts-get') return [];
+      return base?.(name, ...args);
+    }) as never);
+
+    const { result } = await renderReview();
+    await act(async () => {
+      await result.current.apply();
+    });
+
+    expect(setIdentityMap).toHaveBeenCalledTimes(1);
+    const written = setIdentityMap.mock.calls[0][0] as Map<string, unknown>;
+    // An unloaded (empty) account list must not make every entry look
+    // deleted. The unrelated identity survives untouched.
+    expect(written.get('OTHER')).toEqual(otherEntry);
+  });
+
+  it('re-reads accounts on a re-parse instead of pruning against the old list', async () => {
+    const otherEntry = {
+      accountId: 'a-2',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+      hits: 1,
+      lastN: [{ accountId: 'a-2', at: '2026-01-01T00:00:00.000Z' }],
+    };
+    const setIdentityMap = vi.fn();
+    identityMapMock.mockReturnValue([
+      new Map([['OTHER', otherEntry]]),
+      setIdentityMap,
+    ]);
+    const base = sendMock.getMockImplementation() as
+      | ((name: string, ...args: unknown[]) => unknown)
+      | undefined;
+    sendMock.mockImplementation((async (name: string, ...args: unknown[]) => {
+      if (name === 'transactions-parse-file') {
+        return { ...PARSED, ofxIdentities: ['BANK|ACC'] };
+      }
+      return base?.(name, ...args);
+    }) as never);
+
+    const { wrapper } = testStore();
+    const view = renderHook(
+      ({ filename }: { filename: string }) =>
+        useImportReview({
+          accountId: 'a-1',
+          filename,
+          onImported: vi.fn(),
+        }),
+      { wrapper, initialProps: { filename: '/tmp/first.ofx' } },
+    );
+    await waitFor(() => expect(view.result.current.status).toBe('reviewing'));
+
+    // A re-parse with an empty (but loaded) account list must not prune:
+    // the flag is reset at the top of the effect and re-derived from the
+    // fresh list, so the old two-account list is never reused.
+    const current = sendMock.getMockImplementation() as
+      | ((name: string, ...args: unknown[]) => unknown)
+      | undefined;
+    sendMock.mockImplementation((async (name: string, ...args: unknown[]) => {
+      if (name === 'accounts-get') return [];
+      return current?.(name, ...args);
+    }) as never);
+    view.rerender({ filename: '/tmp/second.ofx' });
+    await waitFor(() => expect(view.result.current.status).toBe('reviewing'));
+
+    await act(async () => {
+      await view.result.current.apply();
+    });
+    const written = setIdentityMap.mock.calls[0][0] as Map<string, unknown>;
+    expect(written.get('OTHER')).toEqual(otherEntry);
   });
 });

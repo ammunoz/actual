@@ -1,5 +1,6 @@
 import {
   buildPreviewState,
+  evaluateRow,
   resolvePayees,
   rowKey,
   updateEdits,
@@ -9,7 +10,9 @@ import {
   buildApplyPayload,
   buildPreviewPayload,
   buildUpdatePayload,
+  duplicateBypassAllowed,
 } from './build-payload';
+import type { RuleEffects } from './rule-effects';
 
 const PAYEES = [
   { id: 'p-coffee', name: 'Demo Coffee Shop', transfer_acct: null },
@@ -399,6 +402,44 @@ describe('the update path of a transfer', () => {
   it('refuses a transfer target the budget cannot honour', () => {
     const state = buildTransferState({ transferAccountId: 'a-nope' });
     expect(() => buildUpdatePayload(state, opts)).toThrow(/TRANSFER-001/);
+  });
+
+  it('a rule effect on a matched row is ignored by the real data flow', () => {
+    // `ruleEffectsFor` deliberately SKIPS matched rows: the import's update
+    // path keeps the existing value, so a rule cannot change such a row.
+    // That means a ruled transfer can never reach this update payload from
+    // the review — the entry below is hypothetical, supplied only to check
+    // that a normal update is unaffected when no effect is present.
+    const state = buildTransferState({ memo: 'a note' });
+    const withoutEffects = buildUpdatePayload(state, opts);
+    const withEmptyEffects = buildUpdatePayload(state, {
+      ...opts,
+      ruleEffects: new Map(),
+    });
+    expect(withEmptyEffects).toEqual(withoutEffects);
+  });
+
+  it('honours a ruled transfer entry defensively if one ever reaches here', () => {
+    // The real data flow excludes matched rows from rule effects, so this
+    // cannot happen today. It is wired anyway: if it ever did, treating the
+    // row as an ordinary payee would undo the rule's transfer silently.
+    const state = buildTransferState({ memo: 'a note' });
+    const ruledEffects: RuleEffects = new Map([
+      [
+        'row-0',
+        new Map([
+          [
+            'payee',
+            { field: 'payee' as const, ruleId: 'rule-1', value: 'p-transfer' },
+          ],
+        ]),
+      ],
+    ]);
+    const { updates } = buildUpdatePayload(state, {
+      ...opts,
+      ruleEffects: ruledEffects,
+    });
+    expect(updates[0].update.payee).toBe('p-transfer');
   });
 });
 
@@ -899,6 +940,126 @@ describe('buildApplyPayload — the trust-level gate', () => {
   });
 });
 
+describe('buildApplyPayload — a dropped row', () => {
+  // A dropped row is still sent so it takes part in the matching pass, but it
+  // is marked `skipTransaction` and never lands. Transfer and split checks
+  // only guard against bad data LANDING, so they must not abort the whole
+  // apply for a row the user threw away. A row the gate merely HOLDS is not
+  // dropped: its data still has to be checked.
+
+  function droppedState(edits: Record<string, unknown>) {
+    const state = buildState([mkRow()]);
+    return {
+      ...state,
+      rows: state.rows.map(row => ({
+        ...row,
+        decision: 'drop' as const,
+        edits: { ...row.edits, ...edits },
+      })),
+    };
+  }
+
+  const opts = {
+    accountId: 'a-1',
+    payees: PAYEES,
+    categories: CATEGORIES,
+  };
+
+  it('does not throw on an unbalanced split, and marks the row skipped', () => {
+    // The legs total -500 while the row is -2500. The row never lands, so
+    // there is nothing unbalanced to store.
+    const state = droppedState({
+      splits: [
+        { amountCents: -250, categoryId: 'c-groceries' },
+        { amountCents: -250, categoryId: 'c-groceries' },
+      ],
+    });
+    const payload = buildApplyPayload(state, opts);
+    expect(payload).toHaveLength(1);
+    expect(payload[0].skipTransaction).toBe(true);
+    // No split legs go out with a skipped row either.
+    expect(payload[0].subtransactions).toBeUndefined();
+  });
+
+  it('does not throw on a transfer to an account with no transfer payee', () => {
+    const state = droppedState({ transferAccountId: 'a-nope' });
+    const payload = buildApplyPayload(state, opts);
+    expect(payload).toHaveLength(1);
+    expect(payload[0].skipTransaction).toBe(true);
+    // The skipped row carries no transfer payee.
+    expect(payload[0].payee).not.toBe('p-transfer');
+  });
+
+  it('still throws on the same unbalanced split when the row is not dropped', () => {
+    const state = buildState([mkRow()]);
+    const split = {
+      ...state,
+      rows: state.rows.map(row => ({
+        ...row,
+        edits: {
+          ...row.edits,
+          splits: [
+            { amountCents: -250, categoryId: 'c-groceries' },
+            { amountCents: -250, categoryId: 'c-groceries' },
+          ],
+        },
+      })),
+    };
+    expect(() => buildApplyPayload(split, opts)).toThrow(/SPLIT-004/);
+  });
+
+  it('does not update a dropped matched row', () => {
+    // buildUpdatePayload already refuses a row the gate will not import;
+    // a dropped row is one of those. Guard it here so a future change to
+    // the apply path cannot write a dropped edit through the back door.
+    const state = droppedState({ memo: 'a note' });
+    const { updates } = buildUpdatePayload(state, {
+      accountId: 'a-1',
+      matchedTransactionIds: new Map([['row-0', 'trx-1']]),
+      payees: PAYEES,
+      categories: CATEGORIES,
+      editedRowKeys: new Set(['row-0']),
+    });
+    expect(updates).toEqual([]);
+  });
+});
+
+describe('buildApplyPayload — a held row still validates', () => {
+  it('throws on an unbalanced split the gate holds back', () => {
+    // Held is not dropped: the gate can release it (e.g. by lowering the
+    // trust level), so its data must be checked before it can land.
+    const state = buildPreviewState(
+      buildState([mkRow()]).rows.map(row => ({
+        ...row,
+        flags: [
+          { kind: 'unknown-payee' as const, code: 'PAYEE-UNK-001' as const },
+        ],
+      })),
+      'cautious',
+    );
+    const held = {
+      ...state,
+      rows: state.rows.map(row => ({
+        ...row,
+        edits: {
+          ...row.edits,
+          splits: [
+            { amountCents: -250, categoryId: 'c-groceries' },
+            { amountCents: -250, categoryId: 'c-groceries' },
+          ],
+        },
+      })),
+    };
+    expect(() =>
+      buildApplyPayload(held, {
+        accountId: 'a-1',
+        payees: PAYEES,
+        categories: CATEGORIES,
+      }),
+    ).toThrow(/SPLIT-004/);
+  });
+});
+
 describe('buildApplyPayload — a cleared category', () => {
   it('sends the category the user picked', () => {
     const built = buildPreviewState(buildState([mkRow()]).rows, 'cautious');
@@ -970,6 +1131,44 @@ describe('buildPreviewPayload', () => {
     expect(buildPreviewPayload(state, opts)).toEqual(
       buildApplyPayload(state, opts),
     );
+  });
+});
+
+describe('duplicateBypassAllowed', () => {
+  it('allows the duplicate flag alone at every trust level', () => {
+    // The bypass only updates a transaction the FITID already found; it
+    // never imports a new row, so even paranoid's `block` is safe.
+    const state = buildState([
+      mkRow({ flags: [{ kind: 'duplicate', code: 'FITID-DUP-001' }] }),
+    ]);
+    const row = state.rows[0];
+    for (const level of ['paranoid', 'cautious', 'trusted'] as const) {
+      const evaluation = evaluateRow(row, level, {});
+      expect(duplicateBypassAllowed(row, evaluation, level)).toBe(true);
+    }
+  });
+
+  it('does not allow another blocking or skipping flag', () => {
+    const state = buildState([
+      mkRow({
+        flags: [
+          { kind: 'duplicate', code: 'FITID-DUP-001' },
+          { kind: 'unknown-payee', code: 'PAYEE-UNK-001' },
+        ],
+      }),
+    ]);
+    const row = state.rows[0];
+    const evaluation = evaluateRow(row, 'cautious', {});
+    expect(duplicateBypassAllowed(row, evaluation, 'cautious')).toBe(false);
+  });
+
+  it('does not allow a dropped row', () => {
+    const state = buildState([
+      mkRow({ flags: [{ kind: 'duplicate', code: 'FITID-DUP-001' }] }),
+    ]);
+    const row = { ...state.rows[0], decision: 'drop' as const };
+    const evaluation = evaluateRow(row, 'cautious', {});
+    expect(duplicateBypassAllowed(row, evaluation, 'cautious')).toBe(false);
   });
 });
 
@@ -1056,6 +1255,49 @@ describe('buildUpdatePayload', () => {
       editedRowKeys: new Set(['row-0']),
     });
     expect(updates[0].update.category).toBe('c-groceries');
+  });
+
+  it('never writes a category to the parent of a split', () => {
+    // The reconciliation clears the parent's category before this update
+    // loop runs. Writing it here would re-categorize the parent and count
+    // the money twice. The split's category belongs on its legs, so no
+    // `category` may reach `transaction-update` at all.
+    const state = buildEditedState({
+      // A real change so an update is emitted at all; the category must
+      // still not ride along on the split's parent.
+      memo: 'a note',
+      categoryId: 'c-groceries',
+      splits: [
+        { amountCents: -1500, categoryId: 'c-groceries' },
+        { amountCents: -1000, categoryId: 'c-dining' },
+      ],
+    });
+    const { updates } = buildUpdatePayload(state, {
+      accountId: 'a-1',
+      matchedTransactionIds: MATCHED,
+      payees: PAYEES,
+      categories: CATEGORIES,
+      editedRowKeys: new Set(['row-0']),
+    });
+    expect(updates).toHaveLength(1);
+    expect(updates[0].update.category).toBeUndefined();
+  });
+
+  it('emits no update when a split row only edits the category', () => {
+    // A category-only edit on a split produces no other field to send —
+    // the category cannot go on the parent — so there is nothing to update.
+    const state = buildEditedState({
+      categoryId: 'c-groceries',
+      splits: [{ amountCents: -2500, categoryId: 'c-groceries' }],
+    });
+    const { updates } = buildUpdatePayload(state, {
+      accountId: 'a-1',
+      matchedTransactionIds: MATCHED,
+      payees: PAYEES,
+      categories: CATEGORIES,
+      editedRowKeys: new Set(['row-0']),
+    });
+    expect(updates).toEqual([]);
   });
 
   it('drops a stale category from the update', () => {
@@ -1165,6 +1407,92 @@ describe('buildUpdatePayload', () => {
     expect(updates[0].update.payee).toBe('p-two');
     expect(updates[0].payeeNameToCreate).toBeUndefined();
   });
+
+  it('lets the chosen duplicate row through the gate', () => {
+    // A repeated FITID is a `duplicate` flag, which SKIPs at cautious —
+    // the default trust level. The FIRST edited duplicate is intentionally
+    // allowed to update the existing transaction: the ordinary import path
+    // would keep the existing payee/category and throw the edit away.
+    const state = buildState([
+      mkRow({
+        flags: [{ kind: 'duplicate', code: 'FITID-DUP-001' }],
+      }),
+    ]);
+    const edited = {
+      ...state,
+      rows: state.rows.map(row => ({
+        ...row,
+        edits: { ...row.edits, memo: 'a note' },
+      })),
+    };
+    const opts = {
+      accountId: 'a-1',
+      matchedTransactionIds: MATCHED,
+      payees: PAYEES,
+      categories: CATEGORIES,
+      editedRowKeys: new Set(['row-0']),
+    };
+
+    // Without the opt-in, the gate still holds it back.
+    expect(buildUpdatePayload(edited, opts).updates).toEqual([]);
+
+    const { updates } = buildUpdatePayload(edited, {
+      ...opts,
+      allowDuplicateEditRowKeys: new Set(['row-0']),
+    });
+    expect(updates).toHaveLength(1);
+    expect(updates[0].update.id).toBe('trx-1');
+    expect(updates[0].update.notes).toBe('a note');
+  });
+
+  it('does not let a dropped or hard-blocked duplicate through', () => {
+    const duplicate = {
+      kind: 'duplicate' as const,
+      code: 'FITID-DUP-001' as const,
+    };
+    const hard = {
+      kind: 'amount-mismatch' as const,
+      code: 'AMT-MISMATCH-001' as const,
+    };
+    const state = buildState([mkRow({ flags: [duplicate, hard] })]);
+    const edited = {
+      ...state,
+      rows: state.rows.map(row => ({
+        ...row,
+        edits: { ...row.edits, memo: 'a note' },
+      })),
+    };
+    const allowed = new Set(['row-0']);
+
+    // The hard block is a broken file, not a matter of trust: it still
+    // refuses the update.
+    expect(
+      buildUpdatePayload(edited, {
+        accountId: 'a-1',
+        matchedTransactionIds: MATCHED,
+        payees: PAYEES,
+        categories: CATEGORIES,
+        editedRowKeys: allowed,
+        allowDuplicateEditRowKeys: allowed,
+      }).updates,
+    ).toEqual([]);
+
+    // A row the user threw away is never written, whatever the gate says.
+    const dropped = {
+      ...edited,
+      rows: edited.rows.map(row => ({ ...row, decision: 'drop' as const })),
+    };
+    expect(
+      buildUpdatePayload(dropped, {
+        accountId: 'a-1',
+        matchedTransactionIds: MATCHED,
+        payees: PAYEES,
+        categories: CATEGORIES,
+        editedRowKeys: allowed,
+        allowDuplicateEditRowKeys: allowed,
+      }).updates,
+    ).toEqual([]);
+  });
 });
 
 describe('buildApplyPayload — a user payee edit beats the resolver match', () => {
@@ -1236,5 +1564,93 @@ describe('buildApplyPayload — a user payee edit beats the resolver match', () 
       categories: CATEGORIES,
     });
     expect(payload[0].payee).toBe('p-coffee');
+  });
+});
+
+describe('a transfer made by a rule', () => {
+  /** A payee rule effect naming a hidden transfer payee. */
+  function ruledTransferEffects(): RuleEffects {
+    return new Map([
+      [
+        'row-0',
+        new Map([
+          [
+            'payee',
+            {
+              field: 'payee' as const,
+              ruleId: 'rule-1',
+              value: 'p-transfer',
+            },
+          ],
+        ]),
+      ],
+    ]);
+  }
+
+  it('sends the transfer payee even without a transfer edit', () => {
+    const state = buildState([mkRow()]);
+    const payload = buildApplyPayload(state, {
+      accountId: 'a-1',
+      payees: PAYEES,
+      categories: CATEGORIES,
+      ruleEffects: ruledTransferEffects(),
+    });
+    expect(payload[0].payee).toBe('p-transfer');
+  });
+
+  it('refuses a ruled transfer that is also a split (SPLIT-006)', () => {
+    const state = buildState([mkRow()]);
+    const split = {
+      ...state,
+      rows: state.rows.map(row => ({
+        ...row,
+        edits: {
+          ...row.edits,
+          splits: [
+            { amountCents: -1500, categoryId: 'c-groceries' },
+            { amountCents: -1000, categoryId: 'c-groceries' },
+          ],
+        },
+      })),
+    };
+    expect(() =>
+      buildApplyPayload(split, {
+        accountId: 'a-1',
+        payees: PAYEES,
+        categories: CATEGORIES,
+        ruleEffects: ruledTransferEffects(),
+      }),
+    ).toThrow(/SPLIT-006/);
+  });
+
+  it('does not hold a ruled transfer at cautious for unknown-payee', () => {
+    // The resolver raised `unknown-payee`, but the rule named an existing
+    // transfer payee — so the row's payee is known and it lands.
+    const state = buildState([
+      mkRow({ flags: [{ kind: 'unknown-payee', code: 'PAYEE-UNK-001' }] }),
+    ]);
+    const payload = buildApplyPayload(state, {
+      accountId: 'a-1',
+      payees: PAYEES,
+      categories: CATEGORIES,
+      ruleEffects: ruledTransferEffects(),
+    });
+    expect(payload[0].skipTransaction).toBeUndefined();
+  });
+
+  it('the rule payee wins over a user-chosen transfer', () => {
+    const state = buildState([
+      mkRow({ edits: { transferAccountId: 'a-other' } }),
+    ]);
+    const payload = buildApplyPayload(state, {
+      accountId: 'a-1',
+      payees: [
+        ...PAYEES,
+        { id: 'p-other', name: '', transfer_acct: 'a-other' },
+      ],
+      categories: CATEGORIES,
+      ruleEffects: ruledTransferEffects(),
+    });
+    expect(payload[0].payee).toBe('p-transfer');
   });
 });

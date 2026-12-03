@@ -41,27 +41,33 @@
 
 import {
   effectiveAmountCents,
-  effectiveTransferAccountId,
   evaluateRow,
   isSplitRow,
   normalizePayeeName,
+  outcomeFor,
   rowKey,
   SplitValidationError,
+  TransferValidationError,
   validateSplit,
-  validateTransferRow,
 } from '@actual-app/core/server/transactions/import/review/index';
-import type { ImportPreviewState } from '@actual-app/core/server/transactions/import/review/index';
+import type {
+  ImportPreviewState,
+  PreviewRow,
+  RowEvaluation,
+  TrustLevel,
+} from '@actual-app/core/server/transactions/import/review/index';
 
+import {
+  effectiveReviewTransferAccountId,
+  isRuledTransfer,
+} from './rule-effects';
 import type { RuleEffects } from './rule-effects';
-import type { ImportReviewTransaction, ImportReviewUpdate } from './types';
-
-/** A budget payee, as the payload builder needs it. */
-export type ReviewPayeeRef = {
-  id: string;
-  name: string;
-  /** Set for the hidden per-account payee Actual keeps for transfers. */
-  transfer_acct?: string | null;
-};
+import { liveLegCategory } from './split-reconcile';
+import type {
+  ImportReviewTransaction,
+  ImportReviewUpdate,
+  ReviewPayeeRef,
+} from './types';
 
 export type BuildPayloadOpts = {
   /** The budget account the rows are imported into. */
@@ -102,6 +108,39 @@ function findTransferPayeeId(
   payees: readonly ReviewPayeeRef[],
 ): string | undefined {
   return payees.find(p => p.transfer_acct === accountId)?.id;
+}
+
+/**
+ * Validate the transfer that will actually be sent, rule effects included.
+ *
+ * `validateTransferRow` in core reads only `effectiveTransferAccountId` —
+ * it cannot see a rule that named a transfer payee. For an unruled row it
+ * is the same check; for a ruled row the rule's account is the one that
+ * lands, so validation must use that and not the (possibly stale or
+ * cleared) edit the user made.
+ *
+ * A ruled transfer's target has a transfer payee BY CONSTRUCTION (the
+ * helper only recognises a payee that carries `transfer_acct`), so the
+ * "no transfer payee" error cannot arise for it. The self-transfer guard
+ * still applies: a rule must not make the row transfer to its own account.
+ */
+function validateReviewTransferRow(
+  row: PreviewRow,
+  accountId: string | undefined,
+  liveTransferAccountIds: ReadonlySet<string>,
+): TransferValidationError | null {
+  if (accountId === undefined) return null;
+  if (accountId === row.accountId) {
+    return new TransferValidationError(
+      'TRANSFER-002',
+      'TRANSFER-002: the transfer target is the account the row is in',
+    );
+  }
+  if (liveTransferAccountIds.has(accountId)) return null;
+  return new TransferValidationError(
+    'TRANSFER-001',
+    'TRANSFER-001: the transfer target has no transfer payee',
+  );
 }
 
 /**
@@ -202,6 +241,15 @@ function buildPayload(
   const liveTransferAccountIds = new Set(
     opts.payees.map(p => p.transfer_acct).filter((id): id is string => !!id),
   );
+  // A rule can make a row a transfer by naming a hidden transfer payee.
+  // The gate has to see that too, or `unknown-payee` would still hold a
+  // row whose payee the rule already settled.
+  const gateOpts = {
+    livePayeeNames,
+    ...(opts.ruleEffects && {
+      isRuledTransfer: isRuledTransfer(opts.ruleEffects, opts.payees),
+    }),
+  };
 
   const out: ImportReviewTransaction[] = [];
 
@@ -216,23 +264,50 @@ function buildPayload(
     // Actual's matching pass does `subDays(trans.date, 7)` before it looks
     // at `skipTransaction`. Marking the row is not enough: the throw
     // happens first.
-    const evaluation = evaluateRow(row, state.trustLevel, { livePayeeNames });
+    const evaluation = evaluateRow(row, state.trustLevel, gateOpts);
     if (!evaluation.willSend) continue;
 
-    // A transfer the budget cannot honour is not sent at all.
+    // A row the user DROPPED is still sent so it takes part in the
+    // matching pass, but it is marked `skipTransaction` below and never
+    // lands. Nothing about its transfer or split can change the budget,
+    // so validation that only guards against bad data LANDING would abort
+    // the whole apply for a row that was thrown away. Skip it, and do not
+    // attach a transfer payee or split legs to the skipped row. A row the
+    // gate merely HOLDS is not dropped: its data must still be checked,
+    // because an override can release it.
+    const isDropped = row.decision === 'drop';
+
+    // For a row that will land, a transfer the budget cannot honour is
+    // rejected rather than sent. (A dropped row is exempt: see above.)
     //
     // Without this check the row would fall through to the ordinary
     // payee path below and land as an ordinary transaction with the
     // account's name as its payee — not a transfer, with nothing saying
     // so.
-    const transferProblem = validateTransferRow(row, liveTransferAccountIds);
-    if (transferProblem) {
-      throw transferProblem;
+    if (!isDropped) {
+      const effectiveTransfer = effectiveReviewTransferAccountId(
+        row,
+        opts.ruleEffects,
+        opts.payees,
+      );
+      const transferProblem = validateReviewTransferRow(
+        row,
+        effectiveTransfer,
+        liveTransferAccountIds,
+      );
+      if (transferProblem) {
+        throw transferProblem;
+      }
     }
 
     // The payee the user ended up with. A transfer target wins over the
     // ordinary payee: a transfer row is not a payee row.
-    const transferAccountId = effectiveTransferAccountId(row);
+    //
+    // A dropped row carries none: it never lands, so there is no transfer
+    // to attach it to.
+    const transferAccountId = isDropped
+      ? undefined
+      : effectiveReviewTransferAccountId(row, opts.ruleEffects, opts.payees);
     const transferPayeeId = transferAccountId
       ? findTransferPayeeId(transferAccountId, opts.payees)
       : undefined;
@@ -385,7 +460,7 @@ function buildPayload(
 
     // A split carries its categories on the legs. The parent keeps the
     // payee, date, imported_id and notes; the categories live on the legs.
-    if (isSplitRow(row.edits) && row.edits.splits) {
+    if (!isDropped && isSplitRow(row.edits) && row.edits.splits) {
       // The split is checked against the row it belongs to before it is
       // sent: the legs have to add up to the amount the row is sent
       // with, and the row cannot be a transfer as well.
@@ -402,7 +477,10 @@ function buildPayload(
       // A row cannot be both a transfer and a split. The domain clears
       // one when the other is set, so this can only fire through a bug —
       // and it is checked here because the row is about to be sent.
-      if (effectiveTransferAccountId(row) !== undefined) {
+      if (
+        effectiveReviewTransferAccountId(row, opts.ruleEffects, opts.payees) !==
+        undefined
+      ) {
         throw new SplitValidationError(
           'SPLIT-006',
           'SPLIT-006: a row cannot be both a transfer and a split',
@@ -425,13 +503,9 @@ function buildPayload(
         // `makeChild` decides inherit-vs-override with `"category" in
         // data`, so OMITTING the key makes the leg inherit the parent's
         // category. `null` says "no category" outright.
-        const live =
-          leg.categoryId !== undefined && liveCategoryIds.has(leg.categoryId)
-            ? leg.categoryId
-            : null;
         const sub: { amount: number; category: string | null } = {
           amount: leg.amountCents,
-          category: live,
+          category: liveLegCategory(leg.categoryId, liveCategoryIds),
         };
         return sub;
       });
@@ -449,6 +523,39 @@ function buildPayload(
   return out;
 }
 
+/**
+ * Pure: whether a chosen duplicate-FITID row may bypass the gate for an
+ * in-place update.
+ *
+ * The `duplicate` flag describes the FILE: two file rows carry the FITID of
+ * one budget transaction. It must not stop the one explicit edit that the
+ * apply step chose to write, or that edit would silently go down the
+ * import's ordinary update path and be discarded. The bypass applies at
+ * EVERY trust level — including `paranoid`, where `duplicate` is a `block`
+ * — because it never IMPORTS a new row: it only updates the transaction the
+ * FITID already found, using the user's own edit.
+ *
+ * Everything else still holds: a dropped row is never written, a row the
+ * engine cannot send is refused, and any OTHER flag whose outcome is `skip`
+ * or `block` keeps its veto. Split reconciliation uses this same predicate
+ * so it cannot write a row the update path refused.
+ */
+export function duplicateBypassAllowed(
+  row: PreviewRow,
+  evaluation: RowEvaluation,
+  trustLevel: TrustLevel,
+): boolean {
+  return (
+    row.decision !== 'drop' &&
+    evaluation.willSend &&
+    evaluation.flags.every(flag => {
+      if (flag.kind === 'duplicate') return true;
+      const outcome = outcomeFor(flag.kind, trustLevel);
+      return outcome !== 'skip' && outcome !== 'block';
+    })
+  );
+}
+
 export type BuildUpdateOpts = {
   /** The budget account the rows belong to. */
   accountId: string;
@@ -460,6 +567,27 @@ export type BuildUpdateOpts = {
   categories: readonly { id: string }[];
   /** The rows the user edited, keyed by the row's key. */
   editedRowKeys: ReadonlySet<string>;
+  /**
+   * Edited rows whose FITID repeats one earlier in the file and which were
+   * chosen to update the existing transaction.
+   *
+   * A repeated FITID is flagged `duplicate`, which the gate SKIPs at the
+   * default (cautious) trust level. Left alone, that gate would refuse the
+   * very update that makes the user's edit survive: the row would go to the
+   * import's ordinary path instead, where the existing payee and category
+   * win and the edit is discarded. These rows are allowed through the gate
+   * ONLY for the direct update. Nothing else about the row is relaxed: a
+   * drop, a hard block or another skipping flag still refuses it.
+   */
+  allowDuplicateEditRowKeys?: ReadonlySet<string>;
+  /**
+   * What the budget's rules do to each row, keyed by the row's key.
+   *
+   * A rule that named a transfer payee makes the row a transfer on the
+   * update path too; without this the gate would still hold it on
+   * `unknown-payee` and the update would carry the wrong payee.
+   */
+  ruleEffects?: RuleEffects;
 };
 
 export type BuildUpdateResult = {
@@ -520,6 +648,12 @@ export function buildUpdatePayload(
   const liveTransferAccountIds = new Set(
     opts.payees.map(p => p.transfer_acct).filter((id): id is string => !!id),
   );
+  const gateOpts = {
+    livePayeeNames,
+    ...(opts.ruleEffects && {
+      isRuledTransfer: isRuledTransfer(opts.ruleEffects, opts.payees),
+    }),
+  };
   const updates: PendingUpdate[] = [];
 
   for (const row of state.rows) {
@@ -533,8 +667,17 @@ export function buildUpdatePayload(
 
     // The gate holds the row back, so the row does not land. Updating it
     // would put it in the budget anyway.
-    const evaluation = evaluateRow(row, state.trustLevel, { livePayeeNames });
-    if (!evaluation.willImport) continue;
+    //
+    // The one exception is a duplicated FITID that the apply step chose
+    // for this edit. Its `duplicate` flag is a property of the FILE, not a
+    // refusal of THIS write: the row updates the transaction it already
+    // belongs to, instead of going through the import's update path where
+    // the user's edit would be lost. Every other flag still holds.
+    const evaluation = evaluateRow(row, state.trustLevel, gateOpts);
+    const duplicateAllowed =
+      opts.allowDuplicateEditRowKeys?.has(key) === true &&
+      duplicateBypassAllowed(row, evaluation, state.trustLevel);
+    if (!evaluation.willImport && !duplicateAllowed) continue;
 
     // What the user actually changed, compared against the original row.
     // Each edit is read into a local so the type narrows, rather than
@@ -568,12 +711,20 @@ export function buildUpdatePayload(
         ? editedCategory
         : undefined;
 
+    // A split's category lives on its legs, not on the parent. The
+    // reconciliation runs BEFORE this update loop and clears the parent's
+    // category; writing it here would re-categorize the parent and count
+    // the money twice. So a split row never sends a category through the
+    // update path, and a category-only edit on a split is not a change at
+    // all (there is nothing else to send).
+    const isSplit = isSplitRow(row.edits);
+
     const hasChange =
       amountChanged ||
       dateChanged ||
       payeeChanged ||
       transferChanged ||
-      liveCategoryId !== undefined ||
+      (liveCategoryId !== undefined && !isSplit) ||
       memoChanged;
     if (!hasChange) continue;
 
@@ -586,12 +737,21 @@ export function buildUpdatePayload(
 
     let payeeNameToCreate: string | undefined;
 
-    const transferProblem = validateTransferRow(row, liveTransferAccountIds);
+    const effectiveTransfer = effectiveReviewTransferAccountId(
+      row,
+      opts.ruleEffects,
+      opts.payees,
+    );
+    const transferProblem = validateReviewTransferRow(
+      row,
+      effectiveTransfer,
+      liveTransferAccountIds,
+    );
     if (transferProblem) {
       throw transferProblem;
     }
 
-    const transferAccountId = effectiveTransferAccountId(row);
+    const transferAccountId = effectiveTransfer;
     const transferPayeeId = transferAccountId
       ? findTransferPayeeId(transferAccountId, opts.payees)
       : undefined;
@@ -627,7 +787,7 @@ export function buildUpdatePayload(
       update.payee = null;
     }
 
-    if (liveCategoryId !== undefined) {
+    if (liveCategoryId !== undefined && !isSplit) {
       update.category = liveCategoryId;
     }
 

@@ -12,6 +12,7 @@ import {
   nextHighlightIndex,
 } from './editor-mode';
 import type { EditorSuggestion } from './editor-mode';
+import { shouldIgnoreKeyEvent } from './keymap';
 
 export type EditorPickerProps = {
   /** The label of the field. */
@@ -272,7 +273,13 @@ export function EditorPicker({
   };
 
   const onKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
-    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+    // Arrows navigate the list (holding one is useful); Enter picks. Both
+    // belong to the IME during composition, but only the arrows may repeat.
+    const isArrow = event.key === 'ArrowDown' || event.key === 'ArrowUp';
+    if (shouldIgnoreKeyEvent(event.nativeEvent, { allowRepeat: isArrow })) {
+      return;
+    }
+    if (isArrow) {
       // The caret would jump to the start or the end of the field, which
       // is not what the arrow keys mean here.
       event.preventDefault();
@@ -399,6 +406,8 @@ export function EditorPicker({
                       // room below: without it the header is tight
                       // against the first category beneath it.
                       padding: '4px 8px 2px',
+                      // Never squash a header: the list scrolls instead.
+                      flexShrink: 0,
                     }}
                   >
                     <Text style={{ color: theme.pageTextSubdued }}>
@@ -443,6 +452,11 @@ export function EditorPicker({
                   style={{
                     padding: '4px 8px',
                     cursor: 'default',
+                    // The decisive fix: rows keep their height when the
+                    // pane is short, and the list scrolls instead of
+                    // squeezing them together. `View` sets min-height 0,
+                    // so without this the rows would shrink.
+                    flexShrink: 0,
                     backgroundColor:
                       index === highlight
                         ? theme.menuAutoCompleteBackgroundHover

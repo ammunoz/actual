@@ -48,4 +48,9 @@ export const HELP_LIMITATIONS = [
     The import is not all-or-nothing. Rows are updated first and imported
     second, so a failure can leave the updates behind.
   </Trans>,
+  <Trans key="keyboard-layout">
+    Shortcuts use the physical key positions of a US keyboard. Shift+4 is the
+    amount key and ? (Shift+slash) opens this help; on another layout those keys
+    may print different characters.
+  </Trans>,
 ];

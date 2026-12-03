@@ -1,8 +1,9 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useHotkeys } from 'react-hotkeys-hook';
 import { Trans, useTranslation } from 'react-i18next';
 
 import { Button } from '@actual-app/components/button';
+import { SvgTag } from '@actual-app/components/icons/v1';
 import { Text } from '@actual-app/components/text';
 import { theme } from '@actual-app/components/theme';
 import { View } from '@actual-app/components/view';
@@ -18,6 +19,8 @@ import type {
 } from '@actual-app/core/server/transactions/import/review/index';
 
 import { EditorPicker } from './EditorPicker';
+import { KeyCap } from './KeyCap';
+import { SAVE_KEY, shouldIgnoreKeyEvent } from './keymap';
 import { transferTargets } from './transfer-mode';
 
 export type TransferPaneProps = {
@@ -34,6 +37,20 @@ export type TransferPaneProps = {
    * offered.
    */
   sourceAccountId: string;
+  /**
+   * The target account a RULE set, if one did.
+   *
+   * The row's edits carry no transfer in this case — the payee a rule set
+   * is a hidden transfer payee — so the pane cannot see the target on its
+   * own. `ImportPage` passes it in, and the pane becomes read-only: the
+   * rule's target will land at apply whatever the user picks here.
+   */
+  ruledTransferAccountId?: string | undefined;
+  /**
+   * The rule's description, shown beside the lock so the user can see
+   * which rule owns the field.
+   */
+  ruledByRuleDescription?: string | undefined;
   /**
    * Commit the transfer.
    *
@@ -69,13 +86,36 @@ export function TransferPane({
   accounts,
   payees,
   sourceAccountId,
+  ruledTransferAccountId,
+  ruledByRuleDescription,
   onCommit,
 }: TransferPaneProps) {
   const { t } = useTranslation();
+  const lockId = useId();
+  const lockedTargetRef = useRef<HTMLDivElement | null>(null);
+
+  // A rule-set transfer is LOCKED. Opening the pane with the row's own
+  // target would show an empty field: the rule's payee is a hidden
+  // transfer payee, never an edit on the row. And letting the user pick a
+  // different account here would only be overridden at apply, so the
+  // choice and the outcome would disagree. Show the rule's target and
+  // disable the controls that would change it; Escape still closes.
+  const isRuled = ruledTransferAccountId !== undefined;
+
+  // The locked pane has no field to focus: the picker is gone and both
+  // buttons are disabled. Without a focus target the keyboard would land
+  // on the body, where Escape still closes but nothing reads the lock.
+  // Focus the read-only target once, on open, and give it a description
+  // that says why it cannot be changed.
+  useEffect(() => {
+    if (isRuled) lockedTargetRef.current?.focus();
+  }, [isRuled]);
 
   // The target the row has NOW: the user's own choice, or the
   // resolver's auto-detect, which is a default the user can take away.
-  const currentTargetId = effectiveTransferAccountId(row);
+  const currentTargetId = isRuled
+    ? ruledTransferAccountId
+    : effectiveTransferAccountId(row);
 
   // The draft: the account the row will transfer to.
   //
@@ -85,6 +125,9 @@ export function TransferPane({
   const [targetId, setTargetId] = useState<string | undefined>(
     currentTargetId ?? undefined,
   );
+  // The locked target has no draft: a read-only pane has nothing to save,
+  // and its buttons are disabled.
+  const effectiveTargetId = isRuled ? ruledTransferAccountId : targetId;
 
   const targets = useMemo(
     () => transferTargets(accounts, payees, sourceAccountId),
@@ -96,14 +139,17 @@ export function TransferPane({
     [accounts],
   );
 
-  const targetName = targetId ? (accountNames.get(targetId) ?? '') : '';
+  const targetName = effectiveTargetId
+    ? (accountNames.get(effectiveTargetId) ?? '')
+    : '';
 
   const commit = () => {
-    if (targetId === undefined) return;
-    onCommit(withTransfer(row.edits, targetId));
+    if (isRuled || effectiveTargetId === undefined) return;
+    onCommit(withTransfer(row.edits, effectiveTargetId));
   };
 
   const removeTransfer = () => {
+    if (isRuled) return;
     // The empty string CLEARS the transfer, including the resolver's
     // auto-detect: `undefined` would only clear the user's own choice,
     // and the default would come back.
@@ -118,14 +164,18 @@ export function TransferPane({
   // disables the `app` scope. So this key is free.
   useHotkeys(
     'ctrl+enter',
-    () => {
+    event => {
+      // Ctrl+Enter can also confirm an IME composition. Do not save a
+      // half-composed transfer.
+      if (shouldIgnoreKeyEvent(event)) return;
       commit();
     },
     {
       enableOnFormTags: true,
       // The hotkey and the button agree: there is nothing to save
-      // until a target has been picked.
-      enabled: targetId !== undefined,
+      // until a target has been picked, and a rule's target is not
+      // the user's to save.
+      enabled: !isRuled && effectiveTargetId !== undefined,
     },
   );
 
@@ -146,23 +196,77 @@ export function TransferPane({
         })}
       </Text>
 
-      <EditorPicker
-        label={t('Transfer target')}
-        suggestions={targets}
-        initialText={targetName}
-        // The target the row already has, by id: two accounts can have
-        // the same name.
-        initialSuggestionId={targetId}
-        // A transfer target is an account the budget already has. The
-        // import cannot create an account, so a name that matches
-        // nothing is refused.
-        allowNew={false}
-        testId="import-review-transfer-target"
-        errorText={t('No account matches that name')}
-        onPick={suggestion => {
-          setTargetId(suggestion?.id);
-        }}
-      />
+      {isRuled ? (
+        <>
+          <View
+            id={lockId}
+            data-testid="import-review-transfer-locked"
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              alignSelf: 'flex-start',
+              gap: 6,
+              backgroundColor: theme.noteTagBackground,
+              padding: '4px 8px',
+              borderRadius: 4,
+            }}
+          >
+            <SvgTag width={12} height={12} style={{ flexShrink: 0 }} />
+            <Text style={{ color: theme.noteTagText }}>
+              <Trans>Set by a rule</Trans>
+            </Text>
+            {ruledByRuleDescription ? (
+              <Text
+                data-testid="import-review-transfer-rule-description"
+                style={{ color: theme.noteTagText }}
+              >
+                {ruledByRuleDescription}
+              </Text>
+            ) : null}
+          </View>
+          <View style={{ gap: 2 }}>
+            <Text style={{ color: theme.pageTextSubdued }}>
+              <Trans>Transfer target</Trans>
+            </Text>
+            <View
+              ref={lockedTargetRef}
+              tabIndex={-1}
+              aria-label={t('Transfer target set by a rule')}
+              aria-describedby={lockId}
+              data-testid="import-review-transfer-target-locked"
+              style={{
+                alignSelf: 'flex-start',
+                padding: '0 5px',
+                borderRadius: 3,
+                backgroundColor: theme.formInputBackground,
+                boxShadow: `inset 0 0 0 1px ${theme.ruleLockBorder}`,
+              }}
+            >
+              <Text style={{ color: theme.ruleLockText }}>
+                {targetName || t('Unknown account')}
+              </Text>
+            </View>
+          </View>
+        </>
+      ) : (
+        <EditorPicker
+          label={t('Transfer target')}
+          suggestions={targets}
+          initialText={targetName}
+          // The target the row already has, by id: two accounts can have
+          // the same name.
+          initialSuggestionId={targetId}
+          // A transfer target is an account the budget already has. The
+          // import cannot create an account, so a name that matches
+          // nothing is refused.
+          allowNew={false}
+          testId="import-review-transfer-target"
+          errorText={t('No account matches that name')}
+          onPick={suggestion => {
+            setTargetId(suggestion?.id);
+          }}
+        />
+      )}
 
       <View
         style={{
@@ -192,6 +296,7 @@ export function TransferPane({
           <Button
             variant="normal"
             onPress={removeTransfer}
+            isDisabled={isRuled}
             data-testid="import-review-transfer-remove"
           >
             <Trans>Remove transfer</Trans>
@@ -203,15 +308,16 @@ export function TransferPane({
         <Button
           variant="primary"
           onPress={commit}
-          isDisabled={targetId === undefined}
+          isDisabled={isRuled || effectiveTargetId === undefined}
           data-testid="import-review-transfer-save"
         >
           <Trans>Save transfer</Trans>
+          <KeyCap>{SAVE_KEY}</KeyCap>
         </Button>
       </View>
 
       <Text style={{ color: theme.pageTextSubdued }}>
-        <Trans>Ctrl+Enter to save · Escape to cancel</Trans>
+        <Trans>Escape to cancel</Trans>
       </Text>
     </View>
   );

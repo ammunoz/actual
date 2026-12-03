@@ -34,6 +34,18 @@ function mkRow(overrides: Partial<PreviewRow> = {}): PreviewRow {
 }
 
 describe('the split pane', () => {
+  it('maps the Save split button to its key', () => {
+    // Symmetry with the transfer pane: Ctrl+Enter saves the split, and
+    // the button must carry the same key cap as its counterpart.
+    render(
+      <SplitPane row={mkRow()} categories={CATEGORIES} onCommit={vi.fn()} />,
+    );
+
+    const save = screen.getByTestId('import-review-split-save');
+    expect(save).toHaveTextContent('Save split');
+    expect(within(save).getByTestId('key-cap')).toHaveTextContent('Ctrl+Enter');
+  });
+
   it('points a leg at its own category', async () => {
     // A leg whose category is "Groceries" in the group "Everyday". The
     // name is not unique, so the picker points at the leg's own
@@ -164,5 +176,156 @@ describe('the split pane', () => {
       '-8.33',
       '-8.33',
     ]);
+  });
+
+  it("focuses the new leg's category picker after adding a leg", async () => {
+    // The new leg is deliberately uncategorized, so the user has to fill
+    // its category before the split can be saved. Take them straight to
+    // that field, with its list open, instead of leaving them to find it.
+    render(
+      <SplitPane row={mkRow()} categories={CATEGORIES} onCommit={vi.fn()} />,
+    );
+    await userEvent.click(screen.getByTestId('import-review-split-add'));
+
+    const newCategory = screen.getByTestId(
+      'import-review-split-leg-category-2',
+    );
+    expect(newCategory).toHaveFocus();
+    expect(newCategory).toHaveAttribute('aria-expanded', 'true');
+  });
+
+  it("focuses the new leg's category from a keyboard-only Add leg", async () => {
+    // The review is keyboard-driven: Tab to the button and press Enter,
+    // not just a pointer click. The new leg still has to take the focus.
+    render(
+      <SplitPane row={mkRow()} categories={CATEGORIES} onCommit={vi.fn()} />,
+    );
+    const add = screen.getByTestId('import-review-split-add');
+    // Walk the form the way Tab does, instead of calling `focus()` on the
+    // node: the latter is a DOM change outside Testing Library's act.
+    for (let i = 0; i < 10 && document.activeElement !== add; i++) {
+      await userEvent.tab();
+    }
+    expect(add).toHaveFocus();
+    await userEvent.keyboard('{Enter}');
+
+    const newCategory = screen.getByTestId(
+      'import-review-split-leg-category-2',
+    );
+    expect(newCategory).toHaveFocus();
+    expect(newCategory).toHaveAttribute('aria-expanded', 'true');
+  });
+
+  it('names the uncategorized leg when saving is refused', async () => {
+    const onCommit = vi.fn<(edits: PreviewEdits) => void>();
+    render(
+      <SplitPane
+        row={mkRow({
+          edits: {
+            splits: [
+              { amountCents: -1500, categoryId: 'c-food' },
+              { amountCents: -1000 },
+            ],
+          },
+        })}
+        categories={CATEGORIES}
+        onCommit={onCommit}
+      />,
+    );
+
+    await userEvent.click(screen.getByTestId('import-review-split-save'));
+
+    expect(onCommit).not.toHaveBeenCalled();
+    expect(screen.getByTestId('import-review-split-problem')).toHaveTextContent(
+      'Leg 2 has no category',
+    );
+    let legs = screen.getAllByTestId('import-review-split-leg');
+    expect(legs[1]).toHaveAttribute('data-uncategorized', 'true');
+    expect(legs[0]).not.toHaveAttribute('data-uncategorized');
+
+    // Filling in the named leg clears its marker AND the problem: leaving
+    // the generic SPLIT-005 sentence up until the next save would say
+    // something that is no longer true.
+    await userEvent.click(
+      within(legs[1]).getByTestId('import-review-split-leg-category-1'),
+    );
+    await userEvent.click(within(legs[1]).getByRole('option', { name: 'Fun' }));
+
+    legs = screen.getAllByTestId('import-review-split-leg');
+    expect(legs[1]).not.toHaveAttribute('data-uncategorized');
+    expect(screen.queryByTestId('import-review-split-problem')).toBeNull();
+  });
+
+  it('refuses a split the rule made a transfer, and says a rule did it', async () => {
+    const onCommit = vi.fn<(edits: PreviewEdits) => void>();
+    render(
+      <SplitPane
+        row={mkRow()}
+        categories={CATEGORIES}
+        transferAccountId="a-savings"
+        transferSetByRule
+        onCommit={onCommit}
+      />,
+    );
+
+    await userEvent.click(screen.getByTestId('import-review-split-save'));
+
+    expect(onCommit).not.toHaveBeenCalled();
+    expect(screen.getByTestId('import-review-split-problem')).toHaveTextContent(
+      'A rule makes this row a transfer, so it cannot be split',
+    );
+  });
+
+  it('refuses a split for a transfer the user set', async () => {
+    const onCommit = vi.fn<(edits: PreviewEdits) => void>();
+    render(
+      <SplitPane
+        row={mkRow()}
+        categories={CATEGORIES}
+        transferAccountId="a-savings"
+        onCommit={onCommit}
+      />,
+    );
+
+    await userEvent.click(screen.getByTestId('import-review-split-save'));
+
+    expect(onCommit).not.toHaveBeenCalled();
+    expect(screen.getByTestId('import-review-split-problem')).toHaveTextContent(
+      'A row cannot be both a transfer and a split',
+    );
+  });
+
+  it('advances the named leg when only one of two is fixed', async () => {
+    render(
+      <SplitPane
+        row={mkRow({
+          edits: {
+            splits: [{ amountCents: -1500 }, { amountCents: -1000 }],
+          },
+        })}
+        categories={CATEGORIES}
+        onCommit={vi.fn()}
+      />,
+    );
+    await userEvent.click(screen.getByTestId('import-review-split-save'));
+
+    let legs = screen.getAllByTestId('import-review-split-leg');
+    expect(screen.getByTestId('import-review-split-problem')).toHaveTextContent(
+      'Leg 1 has no category',
+    );
+    expect(legs[0]).toHaveAttribute('data-uncategorized', 'true');
+    expect(legs[1]).not.toHaveAttribute('data-uncategorized');
+
+    await userEvent.click(
+      within(legs[0]).getByTestId('import-review-split-leg-category-0'),
+    );
+    await userEvent.click(within(legs[0]).getByRole('option', { name: 'Fun' }));
+
+    legs = screen.getAllByTestId('import-review-split-leg');
+    expect(screen.getByTestId('import-review-split-problem')).toHaveTextContent(
+      'Leg 2 has no category',
+    );
+    expect(legs[0]).not.toHaveAttribute('data-uncategorized');
+    expect(legs[1]).toHaveAttribute('data-uncategorized', 'true');
   });
 });

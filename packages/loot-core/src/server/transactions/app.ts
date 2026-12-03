@@ -168,7 +168,9 @@ app.method('transaction-update', mutator(updateTransaction));
 app.method('transaction-delete', mutator(deleteTransaction));
 app.method('transaction-move', mutator(undoable(moveTransaction)));
 app.method('transactions-parse-file', mutator(parseTransactionsFile));
-app.method('ofx-parse-identity', mutator(parseOfxIdentityHandler));
+// Read-only: it parses a file and writes nothing, so it is not a mutator.
+// A mutator would queue it behind every pending budget write.
+app.method('ofx-parse-identity', parseOfxIdentityHandler);
 app.method('transactions-export', mutator(exportTransactions));
 app.method('transactions-export-query', mutator(exportTransactionsQuery));
 app.method('get-earliest-transaction', getEarliestTransaction);

@@ -36,7 +36,6 @@ import { View } from '@actual-app/components/view';
 import { send } from '@actual-app/core/platform/client/connection';
 import {
   effectiveAmountCents,
-  effectiveTransferAccountId,
   gateRow,
   isSplitRow,
   normalizePayeeName,
@@ -72,6 +71,7 @@ import { useDispatch, useSelector, useStore } from '#redux';
 import { BankIcon } from './BankIcon';
 import { initialChainContext, nextChainField } from './chain-mode';
 import type { ChainContext } from './chain-mode';
+import { cursorAnnouncement } from './cursor-announcement';
 import { DetailField } from './DetailField';
 import { EDITOR_FOR_ACTION } from './editor-mode';
 import type { EditorMode } from './editor-mode';
@@ -85,11 +85,12 @@ import {
   GLOBAL_ACTIONS,
   KEYMAP,
   REVIEW_SCOPE,
+  shouldIgnoreKeyEvent,
   TRUST_LEVELS,
 } from './keymap';
 import type { ReviewAction } from './keymap';
 import { LeaveImportModal } from './LeaveImportModal';
-import { readIdentityMap, suggestAccount } from './ofx-identity';
+import { suggestFromIdentities } from './ofx-identity';
 import { OwnershipRow } from './OwnershipRow';
 import { ReviewColumns } from './review-columns';
 import { REVIEW_TITLE_ID, ReviewHeader, trustLevelLabel } from './ReviewHeader';
@@ -98,7 +99,10 @@ import { RowEditor } from './RowEditor';
 import { describeRule } from './rule-descriptions';
 import {
   editChangesRuledField,
+  effectiveReviewTransferAccountId,
+  isRuledTransfer,
   RULED_FIELD_FOR_MODE,
+  ruledTransferAccountId,
   visibleEffectFor,
   visibleEffectsFor,
 } from './rule-effects';
@@ -106,17 +110,34 @@ import type { RuledField, RuleEffect } from './rule-effects';
 import { RuledCell, useClearedByRuleLabel } from './RuledCell';
 import { RulePicker } from './RulePicker';
 import type { RulePickerItem } from './RulePicker';
-import { newRuleSeed, rulesForRow } from './rules';
+import {
+  coexistingPayeeRuleOutcome,
+  coveredByPattern,
+  existingRuleCovers,
+  newRuleSeed,
+  payeeRulesCoveringVendor,
+  ruleAppliesToRaw,
+  rulesForRow,
+  vendorPatternOf,
+  widenRule,
+} from './rules';
 import type { ReviewRule } from './rules';
 import { readSession } from './session';
 import type { ImportReviewSession } from './session';
+import {
+  isReviewableSetupFile,
+  shouldApplySuggestion,
+} from './setup-suggestion';
 import { SplitPane } from './SplitPane';
 import { StatusChip } from './StatusChip';
 import { TransferPane } from './TransferPane';
-import { OFX_IDENTITY_MAP_PREF } from './types';
-import { useCustomSyncedPref } from './use-custom-synced-pref';
+import { toPayeeRefs } from './types';
+import { useCursorAnnouncement } from './use-cursor-announcement';
+import { useIdentityMap } from './use-custom-synced-pref';
 import { useImportReview } from './use-import-review';
+import type { CreateRuleOutcome } from './use-import-review';
 import { storageKey, useImportSession } from './use-import-session';
+import { useReviewAutosave } from './use-review-autosave';
 import { ZoneLabel, ZoneSubhead } from './ZoneLabel';
 
 /**
@@ -282,13 +303,16 @@ export function ImportPage({
   // must not overwrite it. Cleared in the picker's onChange so an explicit
   // choice always wins.
   const suggestedAccountRef = useRef<string | null>(null);
+  // Set once the user changes the account picker. A late identity result must
+  // not overwrite an explicit choice made while the lookup was in flight.
+  const accountPickedRef = useRef(false);
   const [pickedFile, setPickedFile] = useState<string | null>(null);
   const filePickRef = useRef(0);
   const [setupMessage, setSetupMessage] = useState<{
     kind: 'suggestion' | 'error';
     text: string;
   } | null>(null);
-  const [identityMapRaw] = useCustomSyncedPref(OFX_IDENTITY_MAP_PREF);
+  const [identityMap] = useIdentityMap();
 
   // `useAccounts` is a react-query hook: on a cold load `data` is undefined
   // until the list resolves, so the initial state above can be empty. Keep
@@ -310,17 +334,31 @@ export function ImportPage({
       const res = await window.Actual.openFileDialog({
         filters: [
           {
-            name: t('Financial files'),
-            extensions: ['qif', 'ofx', 'qfx', 'csv', 'tsv', 'xml'],
+            name: t('OFX/QFX files'),
+            extensions: ['ofx', 'qfx'],
           },
         ],
       });
       if (!res?.[0]) return;
+      // Belt and braces: the review only handles OFX/QFX. If a file from
+      // another source slips through, explain it here rather than navigating
+      // to a review that cannot parse it.
+      if (!isReviewableSetupFile(res[0])) {
+        setPickedFile(null);
+        setSetupMessage({
+          kind: 'error',
+          text: t(
+            'The keyboard review handles OFX and QFX files only. Use the Import button on the account to import other file types.',
+          ),
+        });
+        return;
+      }
       setPickedFile(res[0]);
       // A previous pick may have suggested an account. Treat every new file
       // as fresh: if this one has no suggestion, fall back to the default
       // rather than silently keeping the old file's account.
       suggestedAccountRef.current = null;
+      accountPickedRef.current = false;
       setSetupAccount(openAccounts[0]?.id ?? '');
 
       let suggestion: string | undefined;
@@ -328,17 +366,29 @@ export function ImportPage({
         const identities = await send('ofx-parse-identity', {
           filepath: res[0],
         });
-        const identity = identities.find(id => id.length > 0);
-        if (identity) {
-          const entry = readIdentityMap(identityMapRaw).get(identity);
-          suggestion = suggestAccount(entry, openAccounts);
-        }
+        // Every identity in the file has a say, the same as for the
+        // mismatch warning: the picker is prefilled only when the ones it
+        // knows agree.
+        suggestion = suggestFromIdentities(
+          identityMap,
+          identities,
+          openAccounts,
+        );
       } catch {
         // A file we cannot read for identity is still reviewable. The full
         // parse in the review owns the real error surface.
       }
-      // A newer pick may have finished while this one was awaiting the IPC.
-      if (pick !== filePickRef.current) return;
+      // A newer pick, or an explicit account choice made while the IPC was in
+      // flight, supersedes this result.
+      if (
+        !shouldApplySuggestion({
+          pick,
+          currentPick: filePickRef.current,
+          accountPicked: accountPickedRef.current,
+        })
+      ) {
+        return;
+      }
 
       suggestedAccountRef.current = suggestion ?? null;
       if (suggestion) {
@@ -402,6 +452,39 @@ export function ImportPage({
     filename,
     session,
   });
+
+  /**
+   * Keep the review on this device as the user works.
+   *
+   * This page is a route, not a modal: a browser Back, a sidebar link or a
+   * reload unmounts it without asking, and there is no data router here to
+   * give us a `useBlocker`. Writing the session as the work happens means
+   * `/import?resume=1` — and the command bar's resume item — can pick the
+   * review back up. Reloads and tab closes get a browser confirmation too.
+   */
+  const autosaveDecision = useMemo(
+    () => ({
+      status: review.status,
+      hasState: review.state !== null,
+      hasWork: review.unsavedWork.hasWork,
+    }),
+    [review.status, review.state, review.unsavedWork.hasWork],
+  );
+  const readStoredSession = useCallback(() => {
+    if (!budgetId) return undefined;
+    try {
+      return readSession(window.localStorage.getItem(storageKey(budgetId)));
+    } catch {
+      return undefined;
+    }
+  }, [budgetId]);
+  const { finish: finishAutosave } = useReviewAutosave({
+    decision: autosaveDecision,
+    saveSession: review.saveSession,
+    readStoredSession,
+    resumedFromStored: session !== undefined,
+  });
+
   const { enableScope, disableScope } = useHotkeysContext();
 
   // The page owns the review's hotkey scope. The Modal wrapper used to do
@@ -428,6 +511,9 @@ export function ImportPage({
   // the help, or the confirmation.
   const [pane, setPane] = useState<PaneMode>(null);
   const [leaveModalOpen, setLeaveModalOpen] = useState(false);
+  // A refusal to save is shown INSIDE the leave dialog. The page's own
+  // notice renders behind the modal, where the user cannot see it.
+  const [leaveModalError, setLeaveModalError] = useState<string | null>(null);
   // When an apply pushes another modal (e.g. "merge unused payees"), leave
   // the review hidden but stay on the page: navigating would close that
   // modal through `Modals.tsx` and lose the user's pending question.
@@ -445,6 +531,13 @@ export function ImportPage({
   const afterApply = useCallback(
     (didChange: boolean) => {
       if (!didChange) return;
+      // The work is in the budget now. Latch FIRST, then clear the saved
+      // session: the hook only clears it on one branch of apply, and a
+      // normal apply with updates leaves the old session in the slot. An
+      // unmount write after this would put an already-applied review back
+      // in the command bar, where "resume" would import it a second time.
+      finishAutosave();
+      clearSession();
       // Read the stack NOW: the apply may have pushed a question (e.g.
       // merge unused payees) that must survive the review going away.
       if (store.getState().modals.modalStack.length > 0) {
@@ -453,7 +546,7 @@ export function ImportPage({
         closeReview();
       }
     },
-    [store, closeReview],
+    [store, closeReview, finishAutosave, clearSession],
   );
 
   // The `Why?` disclosure belongs to the row under the cursor. It closes
@@ -501,6 +594,22 @@ export function ImportPage({
    * action, and a scroll would take the target out from under it.
    */
   const focusGrid = () => gridRef.current?.focus({ preventScroll: true });
+
+  // The leave dialog holds the focus while it is up. When it closes on
+  // "Keep reviewing", the focused button unmounts and the focus falls to
+  // the body. The ref remembers that the user stayed, so the grid is
+  // focused only after the modal has gone — and not when we leave the
+  // review via Save or Discard.
+  const keepGridRefocusRef = useRef(false);
+  useEffect(() => {
+    if (!leaveModalOpen && keepGridRefocusRef.current) {
+      keepGridRefocusRef.current = false;
+      // The same call as `focusGrid`, inlined: `focusGrid` is a new
+      // function every render, so depending on it would re-run this
+      // effect each render (the lint rule rejects it).
+      gridRef.current?.focus({ preventScroll: true });
+    }
+  }, [leaveModalOpen, gridRef]);
 
   // As a modal the review trapped Tab inside the dialog. On a page, Tab
   // would otherwise walk out into the sidebar while a row is under the
@@ -698,6 +807,16 @@ export function ImportPage({
     );
   };
 
+  // The budget payees in the shape the rule helpers need, and the two
+  // views of a row's transfer that follow from them. The core row does
+  // not carry rule effects, so both the gate and the transfer checks have
+  // to be told which rows are transfers a rule made. The compiler memoizes
+  // these; no manual wrappers are needed.
+  const payeeRefs = toPayeeRefs(review.payees);
+  const ruledTransferCheck = isRuledTransfer(review.ruleEffects, payeeRefs);
+  const transferAccountFor = (row: PreviewRow) =>
+    effectiveReviewTransferAccountId(row, review.ruleEffects, payeeRefs);
+
   // The payee names, for the same reason as the category names: a rule
   // that sets the payee sets an ID, and the cell shows the NAME.
   const payeeNames = useMemo(
@@ -773,10 +892,22 @@ export function ImportPage({
     // cell says nothing — the user's old payee would be a lie, because
     // it is not what lands.
     if (effect) {
+      // A rule that named a hidden transfer payee makes this row a
+      // transfer. Its payee's NAME is empty, so the cell says the target
+      // ACCOUNT instead — the way Actual's own transactions table does —
+      // while keeping the ruled styling: the rule, not the user, chose
+      // it.
+      const transferAccountId = ruledTransferAccountId(
+        review.ruleEffects,
+        row,
+        payeeRefs,
+      );
       const name =
-        effect.value === null
-          ? undefined
-          : payeeNames.get(String(effect.value));
+        transferAccountId !== undefined
+          ? (accountNames.get(transferAccountId) ?? t('Transfer'))
+          : effect.value === null
+            ? undefined
+            : payeeNames.get(String(effect.value));
       return {
         // A rule that set a payee the budget does not have — it was
         // deleted, or the list is stale — falls back to the raw id.
@@ -798,9 +929,10 @@ export function ImportPage({
     // account, not the vendor the bank file named.
     //
     // A transfer the user has TAKEN AWAY is not a transfer any more, and
-    // `effectiveTransferAccountId` says so — the row falls through to the
-    // file's string below, which is right: there is no payee behind it.
-    const transferAccountId = effectiveTransferAccountId(row);
+    // `effectiveReviewTransferAccountId` says so — the row falls through
+    // to the file's string below, which is right: there is no payee
+    // behind it.
+    const transferAccountId = transferAccountFor(row);
     if (!chosen && transferAccountId !== undefined) {
       return {
         label: accountNames.get(transferAccountId) ?? t('Transfer'),
@@ -919,7 +1051,7 @@ export function ImportPage({
     // A transfer's category is the transfer pseudo-category, not a
     // budget category, so it says "Transfer" the way Actual's own
     // transactions table does.
-    if (effectiveTransferAccountId(row) !== undefined) {
+    if (transferAccountFor(row) !== undefined) {
       return {
         label: t('Transfer'),
         muted: true,
@@ -1037,6 +1169,39 @@ export function ImportPage({
     return {
       date: reviewDate(raw),
       raw,
+      ruled: false,
+      cleared: false,
+    };
+  };
+
+  /**
+   * What the row's notes cell says.
+   *
+   * A rule that sets the notes owns the cell: the engine's value is what
+   * lands, so that is what the cell shows, with the ruled styling. The
+   * review edits the MEMO while the transaction calls it `notes`, so a
+   * rule-cleared field is shown with the cleared treatment.
+   *
+   * Otherwise the cell shows the notes that will actually be imported —
+   * the user's edit to the memo when there is one, else the file's memo.
+   */
+  const notesCell = (
+    row: PreviewRow,
+  ): {
+    notes: string;
+    ruled: boolean;
+    cleared: boolean;
+  } => {
+    const effect = visibleEffectFor(review.ruleEffects, row, 'notes');
+    if (effect) {
+      return {
+        notes: typeof effect.value === 'string' ? effect.value : '',
+        ruled: true,
+        cleared: effect.value === null,
+      };
+    }
+    return {
+      notes: row.edits.memo ?? row.memo ?? '',
       ruled: false,
       cleared: false,
     };
@@ -1164,6 +1329,31 @@ export function ImportPage({
     accountNames.get(id) ?? t('Unknown account');
   const focused = rows[review.focusedIndex];
 
+  // The transfer target a RULE set on the focused row, if one did. The
+  // panes get this passed in: a ruled transfer carries no transfer edit on
+  // the row, so neither pane could find the target on its own.
+  const focusedRuledTransferAccountId = focused
+    ? ruledTransferAccountId(review.ruleEffects, focused, payeeRefs)
+    : undefined;
+  const focusedRuledTransferRuleId = focused
+    ? visibleEffectFor(review.ruleEffects, focused, 'payee')?.ruleId
+    : undefined;
+  const focusedRuledTransferRule = focusedRuledTransferRuleId
+    ? review.rules.find(rule => rule.id === focusedRuledTransferRuleId)
+    : undefined;
+  const focusedRuledTransferDescription = focusedRuledTransferRule
+    ? (() => {
+        const described = describeRule(
+          focusedRuledTransferRule,
+          { payeeNames, categoryNames },
+          t,
+        );
+        return described
+          ? `${described.from} → ${described.to}`
+          : t('a rule in this budget');
+      })()
+    : undefined;
+
   // The facts the EVIDENCE zone shows: the amount that will land, in
   // full (the list's column can truncate it), and the category's group.
   //
@@ -1179,6 +1369,62 @@ export function ImportPage({
       ? clearedByRule
       : format(focusedAmount.cents, 'financial')
     : undefined;
+
+  /**
+   * A rule would apply to the FOCUSED row, but the row is already in the
+   * budget.
+   *
+   * `ruleEffectsFor` deliberately skips matched keys: the import's update
+   * path keeps the EXISTING value (`existing.category || trans.category`),
+   * so a rule cannot change a row that is already there. A person who just
+   * made "always transfer this vendor" sees nothing happen on a row they
+   * re-imported, and has no way to tell whether the rule was lost. The
+   * detail section says so, and points at the keys that DO work on such a
+   * row (`t` for a transfer, or a field edit).
+   *
+   * The rule is tested against the RAW row — the file's vendor string and
+   * the account — because those are the only fields a rule can match that
+   * are available before the engine runs. Transfer rules are included:
+   * their `account` condition is checked against the row's account.
+   */
+  const focusedMatchedRuleApplies = Boolean(
+    focused &&
+    review.isAlreadyImported(rowKey(focused)) &&
+    review.rules.some(rule => ruleAppliesToRaw(rule, focused)),
+  );
+
+  /**
+   * The live-region text for the row the visual cursor is on.
+   *
+   * The text is built from the LATEST render, but the hook changes it only
+   * when the cursor moves or the rows first arrive — an edit to the current
+   * row must not make the screen reader say the same row again. A held key
+   * is settled before the announcement is made.
+   */
+  const cursorAnnouncementText = useCursorAnnouncement(
+    review.focusedIndex,
+    rows.length > 0,
+    () => {
+      const row = rows[review.focusedIndex];
+      if (!row) return '';
+      const evaluation = review.evaluations.get(rowKey(row));
+      const badge = evaluation ? gateBadge(row, evaluation) : null;
+      const amount = amountCell(row);
+      return cursorAnnouncement(
+        {
+          index: review.focusedIndex + 1,
+          total: rows.length,
+          payee: payeeCell(row).label,
+          amount: amount.cleared
+            ? clearedByRule
+            : format(amount.cents, 'financial'),
+          status: badge?.label ?? gateLabel(evaluation?.gate ?? 'allow'),
+        },
+        t,
+      );
+    },
+  );
+
   const focusedAmountColor = focusedAmount?.cleared
     ? undefined
     : focusedAmount
@@ -1246,26 +1492,22 @@ export function ImportPage({
    * place — `visibleEffectsFor` — so the cells and the pane cannot drift
    * apart.
    */
-  const effectsForRow = useCallback(
-    (row: PreviewRow): RuleEffect[] =>
-      visibleEffectsFor(review.ruleEffects, row),
-    [review.ruleEffects],
-  );
+  const effectsForRow = (row: PreviewRow): RuleEffect[] =>
+    visibleEffectsFor(review.ruleEffects, row);
 
   /**
    * The rules that control a field of the FOCUSED row.
    */
-  const focusedEffects = useMemo<readonly RuleEffect[]>(
-    () => (focused ? effectsForRow(focused) : []),
-    [effectsForRow, focused],
-  );
+  const focusedEffects: readonly RuleEffect[] = focused
+    ? effectsForRow(focused)
+    : [];
 
   // One line per field a rule controls. Shared by the two and the "more"
   // halves of the Rules zone so both render the same sentence.
   const renderRuleLine = (effect: RuleEffect) => {
     const rule = review.rules.find(candidate => candidate.id === effect.ruleId);
     const described = rule
-      ? describeRule(rule, { payeeNames, categoryNames })
+      ? describeRule(rule, { payeeNames, categoryNames }, t)
       : undefined;
     return (
       <OwnershipRow
@@ -1291,14 +1533,14 @@ export function ImportPage({
    * `undefined` when no rule controls it, and when there is no editor
    * open at all.
    */
-  const focusedLockedEffect = useMemo<RuleEffect | undefined>(() => {
-    if (!focused || pane?.kind !== 'editor') return undefined;
-    return visibleEffectFor(
-      review.ruleEffects,
-      focused,
-      RULED_FIELD_FOR_MODE[pane.field],
-    );
-  }, [focused, pane, review.ruleEffects]);
+  const focusedLockedEffect: RuleEffect | undefined =
+    focused && pane?.kind === 'editor'
+      ? visibleEffectFor(
+          review.ruleEffects,
+          focused,
+          RULED_FIELD_FOR_MODE[pane.field],
+        )
+      : undefined;
 
   /**
    * The id of the payee the user's edit names.
@@ -1330,13 +1572,13 @@ export function ImportPage({
    * new rule, because the rule is already there — Shift+E opens it in
    * the rule picker.
    */
-  const focusedRuledFields = useMemo(() => {
+  const focusedRuledFields = (() => {
     const fields = new Set<RuledField>();
     for (const effect of focusedEffects) {
       fields.add(effect.field);
     }
     return fields;
-  }, [focusedEffects]);
+  })();
 
   /**
    * The chain's next field, and the plan it belongs to.
@@ -1348,14 +1590,26 @@ export function ImportPage({
    * `undefined` means the chain is over: the field the user is on is the
    * last one.
    */
-  const advanceChain = useCallback(
-    (current: EditorMode, row: PreviewRow) => {
-      const chain = initialChainContext(row, focusedRuledFields, hasAmountFlag);
-      const next = nextChainField(current, chain, row, focusedRuledFields);
-      return next ? { field: next, chain } : undefined;
-    },
-    [focusedRuledFields, hasAmountFlag],
-  );
+  const advanceChain = (current: EditorMode, row: PreviewRow) => {
+    // The chain must see transfers a rule made, not just the transfer
+    // edits the row carries: a ruled transfer has no category of its
+    // own, so the chain skips the category stop.
+    const transferOpts = { transferAccountId: transferAccountFor(row) };
+    const chain = initialChainContext(
+      row,
+      focusedRuledFields,
+      hasAmountFlag,
+      transferOpts,
+    );
+    const next = nextChainField(
+      current,
+      chain,
+      row,
+      focusedRuledFields,
+      transferOpts,
+    );
+    return next ? { field: next, chain } : undefined;
+  };
 
   /**
    * The rules that control a field of the focused row, by id.
@@ -1363,10 +1617,9 @@ export function ImportPage({
    * Two rules can control two fields of the same row, and each of them
    * has to be openable in its own right.
    */
-  const focusedRuleIds = useMemo(
-    () => [...new Set(focusedEffects.map(effect => effect.ruleId))],
-    [focusedEffects],
-  );
+  const focusedRuleIds = [
+    ...new Set(focusedEffects.map(effect => effect.ruleId)),
+  ];
 
   /**
    * The amount a rule controls on the focused row, if one does.
@@ -1374,11 +1627,11 @@ export function ImportPage({
    * The split pane's legs have to add up to the amount the row will
    * hold, and a rule's amount is that amount.
    */
-  const focusedRuledAmount = useMemo(() => {
+  const focusedRuledAmount = (() => {
     if (!focused) return undefined;
     const effect = visibleEffectFor(review.ruleEffects, focused, 'amount');
     return typeof effect?.value === 'number' ? effect.value : undefined;
-  }, [focused, review.ruleEffects]);
+  })();
 
   /**
    * The name of a field, in the user's words.
@@ -1414,13 +1667,12 @@ export function ImportPage({
   // A rule is offered only when it can be written truthfully: the
   // vendor rule needs a vendor string and a payee, and the category
   // rule needs a payee BY ID — that is what its condition matches on.
-  const focusedRules = useMemo(
-    () =>
-      focused
-        ? rulesForRow(focused, review.payees, review.categories)
-        : undefined,
-    [focused, review.categories, review.payees],
-  );
+  const focusedRules = focused
+    ? rulesForRow(focused, review.payees, review.categories, {
+        transferAccountId: transferAccountFor(focused),
+        isRuledTransfer: focusedRuledTransferAccountId !== undefined,
+      })
+    : undefined;
 
   /**
    * What the rule picker offers.
@@ -1436,6 +1688,65 @@ export function ImportPage({
     if (!focused) return [];
     const items: RulePickerItem[] = [];
 
+    /**
+     * Offer a rule the row could create, unless an existing rule already
+     * covers the row. When an existing rule says the same thing with an
+     * exact vendor condition that the proposed pattern would WIDEN, offer
+     * that widening as a separate, explicit action instead of adding a
+     * second rule that overlaps it.
+     */
+    const offer = (
+      id: string,
+      rule: ReviewRule,
+      description: string,
+      message: string,
+    ) => {
+      if (existingRuleCovers(review.rules, rule)) {
+        items.push({
+          kind: 'covered',
+          id: `covered-${id}`,
+          description: t('Already covered by an existing rule'),
+        });
+        return;
+      }
+      items.push({ kind: 'create', id, description, rule, message });
+
+      const pattern = vendorPatternOf(rule);
+      // Widening to a regex would change what the existing rule matches
+      // in ways the review cannot promise, so it is never offered.
+      if (!pattern || pattern.op === 'matches') return;
+      for (const existing of coveredByPattern(review.rules, rule, pattern)) {
+        const described = describeRule(
+          existing,
+          { payeeNames, categoryNames },
+          t,
+        );
+        const from = described
+          ? `${described.from} → ${described.to}`
+          : t('a rule in this budget');
+        const widened = widenRule(existing, pattern, review.payees);
+        // A transfer rule is pulled to `pre` when widened. Say so: the
+        // item changes the rule's place in the order, not just its text.
+        const description =
+          widened.stage !== existing.stage
+            ? t(
+                'Widen existing rule: {{rule}} → contains {{value}} (moves the rule to run first)',
+                { rule: from, value: pattern.value },
+              )
+            : t('Widen existing rule: {{rule}} → contains {{value}}', {
+                rule: from,
+                value: pattern.value,
+              });
+        items.push({
+          kind: 'widen',
+          id: `widen-${existing.id}-${id}`,
+          description,
+          rule: widened,
+          originalRule: existing,
+        });
+      }
+    };
+
     for (const ruleId of focusedRuleIds) {
       const rule = review.rules.find(candidate => candidate.id === ruleId);
       // The rule is not in the budget's list — it was made on another
@@ -1444,7 +1755,7 @@ export function ImportPage({
       const field = focusedEffects.find(
         effect => effect.ruleId === ruleId,
       )?.field;
-      const described = describeRule(rule, { payeeNames, categoryNames });
+      const described = describeRule(rule, { payeeNames, categoryNames }, t);
       items.push({
         kind: 'edit',
         id: `rule-${ruleId}`,
@@ -1475,39 +1786,67 @@ export function ImportPage({
       const targetName = review.accounts.find(
         account => account.id === transferAccountId,
       )?.name;
-      items.push({
-        kind: 'create',
-        id: 'new-transfer-rule',
-        description: targetName
+      offer(
+        'new-transfer-rule',
+        focusedRules.toTransfer,
+        targetName
           ? t('always transfer to {{account}} in this account', {
               account: targetName,
             })
           : t('always transfer this vendor in this account'),
-        rule: focusedRules.toTransfer,
-        message: transferRuleCreatedMessage,
-      });
+        transferRuleCreatedMessage,
+      );
+      // A vendor→payee rule and the transfer rule both fire on this row.
+      // Which one lands depends on their stages and condition operators:
+      // `rankRules` runs the higher-scoring rule later within a stage, and
+      // a later stage always wins. Say which, rather than let the user
+      // discover the coexistence at the next import. Informational only —
+      // the transfer rule is still offered.
+      const coexisting = payeeRulesCoveringVendor(
+        review.rules,
+        focused.payeeRaw,
+      );
+      if (coexisting.length > 0) {
+        const outcome = coexistingPayeeRuleOutcome(
+          coexisting,
+          focusedRules.toTransfer,
+        );
+        const description =
+          outcome === 'payee'
+            ? t(
+                "A rule already sets this vendor's payee; it runs after the transfer rule and would override it.",
+              )
+            : outcome === 'undecided'
+              ? t(
+                  "Another rule also sets this vendor's payee; which one wins depends on rule order.",
+                )
+              : t(
+                  "A rule already sets this vendor's payee; the transfer rule runs after it and wins.",
+                );
+        items.push({
+          kind: 'warning',
+          id: 'transfer-payee-rule-coexistence',
+          description,
+        });
+      }
     }
     if (focusedRules?.vendorToPayee) {
-      items.push({
-        kind: 'create',
-        id: 'new-vendor-to-payee',
-        description: t('always this payee for this vendor'),
-        rule: focusedRules.vendorToPayee,
-        message: t(
-          'Rule created. This vendor will always use this payee, from now on.',
-        ),
-      });
+      offer(
+        'new-vendor-to-payee',
+        focusedRules.vendorToPayee,
+        t('always this payee for this vendor'),
+        t('Rule created. This vendor will always use this payee, from now on.'),
+      );
     }
     if (focusedRules?.payeeToCategory) {
-      items.push({
-        kind: 'create',
-        id: 'new-payee-to-category',
-        description: t('always this category for this payee'),
-        rule: focusedRules.payeeToCategory,
-        message: t(
+      offer(
+        'new-payee-to-category',
+        focusedRules.payeeToCategory,
+        t('always this category for this payee'),
+        t(
           'Rule created. This payee will always use this category, from now on.',
         ),
-      });
+      );
     }
     // The escape hatch, on every focused row even when neither of the
     // row-derived rules can be offered. It is last so the picker opens on
@@ -1575,11 +1914,14 @@ export function ImportPage({
    * says exactly what it does, the details pane says so before the
    * click, and the notice says it again after.
    */
-  const createRule = async (rule: ReviewRule | undefined, message: string) => {
-    if (!rule || creatingRule) return;
+  const writeRule = async (
+    write: () => Promise<CreateRuleOutcome>,
+    message: string,
+  ) => {
+    if (creatingRule) return;
     setCreatingRule(true);
     try {
-      const outcome = await review.createRule(rule);
+      const outcome = await write();
       setNotice(
         outcome === 'created'
           ? message
@@ -1589,14 +1931,29 @@ export function ImportPage({
               )
             : outcome === 'unchanged'
               ? t('That rule already says this. Nothing was changed.')
-              : outcome === 'busy'
-                ? t('Another rule is being written. Nothing was changed.')
-                : t('The rule could not be created. Nothing was changed.'),
+              : outcome === 'stale-rule'
+                ? t(
+                    'The rule changed since the review started; nothing was updated.',
+                  )
+                : outcome === 'busy'
+                  ? t('Another rule is being written. Nothing was changed.')
+                  : t('The rule could not be created. Nothing was changed.'),
       );
     } finally {
       setCreatingRule(false);
     }
   };
+
+  const createRule = (rule: ReviewRule | undefined, message: string) => {
+    if (!rule) return;
+    return writeRule(() => review.createRule(rule), message);
+  };
+
+  const widenRuleInReview = (rule: RuleEntity, originalRule: RuleEntity) =>
+    writeRule(
+      () => review.updateRule(rule, originalRule),
+      t('Rule widened. This rule now covers more vendors.'),
+    );
 
   /**
    * What the user chose in the rule picker.
@@ -1608,7 +1965,7 @@ export function ImportPage({
     // The write is guarded in `createRule`, but closing the pane first
     // would leave the user with a closed pane and no word about why
     // nothing happened. Say it here, and leave the pane open.
-    if (item.kind === 'create' && creatingRule) {
+    if ((item.kind === 'create' || item.kind === 'widen') && creatingRule) {
       setNotice(t('Another rule is being written. Nothing was changed.'));
       return;
     }
@@ -1621,6 +1978,14 @@ export function ImportPage({
       void createRule(item.rule, item.message);
       return;
     }
+    if (item.kind === 'widen') {
+      // Picking this item IS the confirmation: the rule already exists,
+      // and only its vendor condition is being widened. The review keeps
+      // the id, every other condition and all the actions.
+      void widenRuleInReview(item.rule, item.originalRule);
+      return;
+    }
+    if (item.kind === 'covered' || item.kind === 'warning') return;
     openRuleEditor(item.ruleId);
   };
 
@@ -1634,7 +1999,10 @@ export function ImportPage({
   // What the gate does to the focused row at the CURRENT trust level. The
   // detail says this in words; the header says it as a control.
   const currentGate = focused
-    ? gateRow(focused, review.trustLevel, { livePayeeNames })
+    ? gateRow(focused, review.trustLevel, {
+        livePayeeNames,
+        isRuledTransfer: ruledTransferCheck,
+      })
     : undefined;
 
   // The verdict wears the TEXT token for its outcome — a coloured word,
@@ -1672,11 +2040,16 @@ export function ImportPage({
     // saveSession refuses an oversized session; in that case it is better
     // to stay on the page and say so than to leave with nothing saved.
     if (!review.saveSession()) {
-      setNotice(
+      // Say so INSIDE the dialog: the page notice is behind the modal, so
+      // the user would never see why nothing happened.
+      setLeaveModalError(
         t('This review is too big to save. Apply it, or throw it away.'),
       );
       return false;
     }
+    // The session is already saved; do not write it again on unmount.
+    finishAutosave();
+    setLeaveModalError(null);
     setLeaveModalOpen(false);
     closeReview();
     return true;
@@ -1684,8 +2057,12 @@ export function ImportPage({
 
   /** Throw the review away, clear any saved copy, then leave. */
   const discardAndLeave = (): boolean => {
+    // Latch before clearing: the unmount write must not resurrect the
+    // session the user just threw away.
+    finishAutosave();
     review.close();
     clearSession();
+    setLeaveModalError(null);
     setLeaveModalOpen(false);
     closeReview();
     return true;
@@ -1714,10 +2091,20 @@ export function ImportPage({
    */
   const requestClose = () => {
     if (review.unsavedWork.hasWork) {
+      // A refusal belongs to the attempt that caused it. Do not carry a
+      // stale "too big to save" into a fresh leave dialog.
+      setLeaveModalError(null);
       setLeaveModalOpen(true);
       return;
     }
     confirmClose();
+  };
+
+  /** Stay on the review, handing the keyboard back to the grid. */
+  const keepReviewing = () => {
+    keepGridRefocusRef.current = true;
+    setLeaveModalError(null);
+    setLeaveModalOpen(false);
   };
 
   /**
@@ -1824,6 +2211,8 @@ export function ImportPage({
           );
           break;
         }
+        // Already saved. The unmount write must not repeat it.
+        finishAutosave();
         closeReview();
         break;
       }
@@ -1870,14 +2259,16 @@ export function ImportPage({
       case 'edit-split': {
         // A row is EITHER a transfer OR a split, never both.
         //
-        // The check uses `effectiveTransferAccountId`, NOT
+        // The check uses `effectiveReviewTransferAccountId`, NOT
         // `edits.transferAccountId`, because the resolver's account-name
         // auto-detect sets `matchedTransferAccountId` without the user
         // confirming it: a row whose vendor string happens to equal a
         // budget account name would otherwise become a split here, and
-        // then fail the apply step's transfer/split check.
+        // then fail the apply step's transfer/split check. It also sees a
+        // transfer a RULE made by naming a hidden transfer payee, which
+        // the row itself does not carry.
         if (!focused) break;
-        if (effectiveTransferAccountId(focused) !== undefined) {
+        if (transferAccountFor(focused) !== undefined) {
           setNotice(t('This row is a transfer, so it cannot be split'));
           break;
         }
@@ -1929,6 +2320,7 @@ export function ImportPage({
           focused,
           focusedRuledFields,
           hasAmountFlag,
+          { transferAccountId: transferAccountFor(focused) },
         );
         const first = chain.remaining[0];
         if (!first) {
@@ -2026,6 +2418,16 @@ export function ImportPage({
       const action = actionForHotkey(handler.hotkey);
       if (!action) return;
 
+      // A held navigation key is useful; a held deciding key is not.
+      // Composition must never reach the handler at all.
+      if (
+        shouldIgnoreKeyEvent(event, {
+          allowRepeat: action === 'move-next' || action === 'move-prev',
+        })
+      ) {
+        return;
+      }
+
       let inControl = false;
       if (event.target instanceof HTMLElement) {
         const target = event.target;
@@ -2102,7 +2504,10 @@ export function ImportPage({
   // the key is pressed in an input.
   useHotkeys(
     'escape',
-    () => {
+    event => {
+      // Escape confirms/cancels an IME composition too. It must not close
+      // the pane while the user was still typing into a field.
+      if (shouldIgnoreKeyEvent(event)) return;
       openPane(null);
     },
     { enabled: pane !== null, enableOnFormTags: true },
@@ -2112,7 +2517,10 @@ export function ImportPage({
   // the pane is open, so this is the only one that can fire.
   useHotkeys(
     'shift+slash',
-    () => {
+    event => {
+      // A held `?` must not flip the help open and shut repeatedly, and
+      // the keystroke that confirms a composition is not a command.
+      if (shouldIgnoreKeyEvent(event)) return;
       setNotice(null);
       setPane(current => (current?.kind === 'help' ? null : current));
     },
@@ -2239,8 +2647,10 @@ export function ImportPage({
             data-testid="import-review-setup-account"
             value={setupAccount}
             onChange={event => {
-              // An explicit choice wins over any suggestion.
+              // An explicit choice wins over any suggestion, including one
+              // still in flight from the identity lookup.
               suggestedAccountRef.current = null;
+              accountPickedRef.current = true;
               setSetupMessage(null);
               setSetupAccount(event.target.value);
             }}
@@ -2375,9 +2785,13 @@ export function ImportPage({
             focusGrid();
           }}
           willImport={summary.willImport}
-          // The Import button is off while a pane owns the keyboard:
-          // the confirmation's outcomes are Keep and Discard, and a
-          // split the user has not saved would be applied without.
+          // The Import button is off while ANY pane owns the keyboard:
+          // a split or transfer the user has not saved would be applied
+          // without, and a field editor holds a typed value that is not
+          // committed yet. Ctrl+S is off under a pane for the same
+          // reason, so the mouse path must agree. (The leave dialog,
+          // whose outcomes are Keep and Discard, is covered by its own
+          // clause below.)
           isImportDisabled={
             isLoading ||
             rows.length === 0 ||
@@ -2386,9 +2800,7 @@ export function ImportPage({
             // not be in the import.
             creatingRule ||
             leaveModalOpen ||
-            pane?.kind === 'rules' ||
-            pane?.kind === 'split' ||
-            pane?.kind === 'transfer'
+            pane !== null
           }
           onApply={() => {
             void review.apply().then(afterApply);
@@ -2695,6 +3107,20 @@ export function ImportPage({
                       </Text>
                     ),
                   }}
+                  notes={{
+                    testId: 'import-review-header-notes',
+                    role: 'columnheader',
+                    children: (
+                      <Text
+                        style={{
+                          color: theme.tableHeaderText,
+                          fontWeight: 500,
+                        }}
+                      >
+                        <Trans>Notes</Trans>
+                      </Text>
+                    ),
+                  }}
                   amount={{
                     testId: 'import-review-header-amount',
                     role: 'columnheader',
@@ -2740,6 +3166,7 @@ export function ImportPage({
                 const payee = payeeCell(row);
                 const amountCellValue = amountCell(row);
                 const dateCellValue = dateCell(row);
+                const notesCellValue = notesCell(row);
                 return (
                   <View
                     innerRef={element => {
@@ -2747,6 +3174,11 @@ export function ImportPage({
                     }}
                     role="row"
                     key={row.previewKey ?? row.importedId ?? String(index)}
+                    // A table row is not a selectable gridcell, so
+                    // `aria-selected` is not valid here. `aria-current`
+                    // marks the one row the cursor is on — the same row
+                    // the detail section describes.
+                    aria-current={isFocused ? 'true' : undefined}
                     data-testid="import-review-row"
                     data-focused={isFocused ? 'true' : 'false'}
                     data-decision={row.decision}
@@ -2886,6 +3318,31 @@ export function ImportPage({
                           </TextOneLine>
                         ),
                       }}
+                      notes={{
+                        testId: 'import-review-row-notes',
+                        role: 'cell',
+                        ruled: notesCellValue.ruled,
+                        children: notesCellValue.ruled ? (
+                          <RuledCell
+                            label={notesCellValue.notes}
+                            cleared={notesCellValue.cleared}
+                            // A CLEARED field has no notes, so there is
+                            // no value to put in the tooltip.
+                            title={
+                              notesCellValue.cleared
+                                ? undefined
+                                : notesCellValue.notes
+                            }
+                          />
+                        ) : (
+                          /* A long memo must not grow the row: it
+                               truncates on one line, with the full value
+                               in the tooltip. */
+                          <TextOneLine title={notesCellValue.notes}>
+                            {notesCellValue.notes}
+                          </TextOneLine>
+                        ),
+                      }}
                       amount={{
                         testId: 'import-review-row-amount',
                         role: 'cell',
@@ -2931,6 +3388,20 @@ export function ImportPage({
                 );
               })}
             </View>
+            {/* The grid's focus ring says where the cursor is to a sighted
+                person. This says it to a screen reader: `role="status"`
+                with `aria-live="polite"` announces the row the cursor
+                moved to, without interrupting the user. It is visually
+                hidden with the app's own style, and its text changes ONLY
+                when the cursor moves or rows first arrive. */}
+            <Text
+              role="status"
+              aria-live="polite"
+              data-testid="import-review-cursor-announcement"
+              style={styles.visuallyHidden}
+            >
+              {cursorAnnouncementText}
+            </Text>
           </View>
 
           {focused ? (
@@ -3052,6 +3523,18 @@ export function ImportPage({
                         style={{ color: theme.tableHeaderText }}
                       >
                         <Trans>This transaction is already in the budget</Trans>
+                      </Text>
+                    ) : null}
+                    {focusedMatchedRuleApplies ? (
+                      <Text
+                        data-testid="import-review-rule-matched-already-imported"
+                        style={{ color: theme.tableHeaderText }}
+                      >
+                        <Trans>
+                          A rule would apply to this transaction, but rules
+                          don&apos;t change transactions already in your budget.
+                          Press t to make it a transfer, or edit the fields.
+                        </Trans>
                       </Text>
                     ) : null}
                   </View>
@@ -3230,7 +3713,10 @@ export function ImportPage({
                           >
                             {trustLevelLabel(t, level)}:{' '}
                             {gateLabel(
-                              gateRow(focused, level, { livePayeeNames }),
+                              gateRow(focused, level, {
+                                livePayeeNames,
+                                isRuledTransfer: ruledTransferCheck,
+                              }),
                             )}
                           </Text>
                         ))}
@@ -3657,7 +4143,7 @@ export function ImportPage({
                   // changes in a way they may not have meant.
                   if (
                     focused &&
-                    effectiveTransferAccountId(focused) !== undefined &&
+                    transferAccountFor(focused) !== undefined &&
                     edits.payeeCanonical !== undefined
                   ) {
                     setNotice(
@@ -3724,6 +4210,11 @@ export function ImportPage({
                 // A rule that controls the amount changes what the row
                 // will hold, so the legs have to add up to THAT.
                 targetAmountCents={focusedRuledAmount}
+                // The rule-aware target, so a transfer a rule made is
+                // refused as well as one the user set. The wording says
+                // which, because editing the row cannot undo a rule.
+                transferAccountId={transferAccountFor(focused)}
+                transferSetByRule={focusedRuledTransferAccountId !== undefined}
                 onCommit={(edits: PreviewEdits) => {
                   // A row that is already in the budget can be split:
                   // the apply step rewrites the legs of the transaction
@@ -3744,6 +4235,10 @@ export function ImportPage({
                 // IN: a transaction cannot transfer to the account it is
                 // in. The row's account is the one that counts.
                 sourceAccountId={focused.accountId}
+                // A rule-set transfer is locked: the pane shows the rule's
+                // target and refuses edits that apply would override.
+                ruledTransferAccountId={focusedRuledTransferAccountId}
+                ruledByRuleDescription={focusedRuledTransferDescription}
                 onCommit={(edits: PreviewEdits) => {
                   review.edit(review.focusedIndex, edits);
                   openPane(null);
@@ -3754,7 +4249,12 @@ export function ImportPage({
             {pane?.kind === 'help' ? <HelpOverlay /> : null}
 
             {pane?.kind === 'rules' ? (
-              <RulePicker items={pane.items} onPick={pickRuleItem} />
+              <RulePicker
+                items={pane.items}
+                onPick={pickRuleItem}
+                rawVendor={focused?.payeeRaw}
+                payees={review.payees}
+              />
             ) : null}
           </View>
 
@@ -3840,9 +4340,10 @@ export function ImportPage({
         <LeaveImportModal
           decided={review.unsavedWork.decided}
           edited={review.unsavedWork.edited}
-          onKeep={() => setLeaveModalOpen(false)}
+          onKeep={keepReviewing}
           onSaveAndLeave={saveAndLeave}
           onDiscardAndLeave={discardAndLeave}
+          error={leaveModalError ?? undefined}
         />
       ) : null}
     </>

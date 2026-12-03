@@ -61,25 +61,33 @@ import type {
 } from '@actual-app/core/types/models';
 import type { RuleEntity } from '@actual-app/core/types/models/rule';
 
+import { addNotification } from '#notifications/notificationsSlice';
 import { aqlQuery } from '#queries/aqlQuery';
 import { useDispatch } from '#redux';
 import { setNewTransactions } from '#transactions/transactionsSlice';
 
 import {
+  countUnappliedEditedDuplicates,
   findImportedTransactions,
   matchRowsToTransactions,
 } from './already-imported';
+import type { ImportedTransactions } from './already-imported';
 import {
   buildApplyPayload,
   buildPreviewPayload,
   buildUpdatePayload,
+  duplicateBypassAllowed,
 } from './build-payload';
-import type { ReviewPayeeRef } from './build-payload';
-import { findMismatch, readIdentityMap, recordAccounts } from './ofx-identity';
-import type { AccountMismatch } from './ofx-identity';
-import { ruleEffectsFor } from './rule-effects';
+import { findMismatch } from './ofx-identity';
+import type { AccountMismatch, IdentityEntry } from './ofx-identity';
+import {
+  OFX_IDENTITY_CAP,
+  pruneIdentityMap,
+  recordIdentityEntries,
+} from './ofx-identity-prefs';
+import { isRuledTransfer, ruleEffectsFor } from './rule-effects';
 import type { ReportedRow, RuleEffects } from './rule-effects';
-import { ruleToWrite } from './rules';
+import { ruleToWrite, sameActions, sameConditions } from './rules';
 import type { ReviewRule } from './rules';
 import {
   buildSession,
@@ -97,8 +105,8 @@ import {
 } from './split-reconcile';
 import type { SplitTransactionUpdate } from './split-reconcile';
 import { transferErrorMessage } from './transfer-error-labels';
-import { OFX_IDENTITY_MAP_PREF, VENDOR_MAP_PREF } from './types';
-import { useCustomSyncedPref } from './use-custom-synced-pref';
+import { toPayeeRefs, VENDOR_MAP_PREF } from './types';
+import { useCustomSyncedPref, useIdentityMap } from './use-custom-synced-pref';
 import { useImportSession } from './use-import-session';
 
 export type ReviewStatus = 'idle' | 'parsing' | 'reviewing' | 'applying';
@@ -258,7 +266,13 @@ export type CreateRuleOutcome =
   | 'created-stale'
   | 'unchanged'
   | 'failed'
-  | 'busy';
+  | 'busy'
+  /**
+   * An UPDATE was asked for, but the rule in the budget no longer says
+   * what the review last saw. The write was refused rather than
+   * overwriting a change made elsewhere.
+   */
+  | 'stale-rule';
 
 /**
  * What upstream's rule handlers return.
@@ -386,6 +400,21 @@ export type ImportReviewState = {
    */
   createRule: (rule: ReviewRule) => Promise<CreateRuleOutcome>;
   /**
+   * Update an existing rule in place, keeping its id.
+   *
+   * The write and the refresh are the same as `createRule`'s; only the
+   * method is fixed to `rule-update` and the rule already carries its id.
+   * Used when the user explicitly asks the review to WIDEN a rule it
+   * found rather than make a new one. Resolves to what came of it.
+   */
+  updateRule: (
+    rule: RuleEntity,
+    original: Pick<
+      RuleEntity,
+      'stage' | 'conditionsOp' | 'conditions' | 'actions'
+    >,
+  ) => Promise<CreateRuleOutcome>;
+  /**
    * Put the review aside, so it can be picked up later.
    *
    * Returns false when it does not fit: the storage is full, or the
@@ -411,6 +440,32 @@ export function readVendorMap(raw: string | undefined): VendorMap | undefined {
   } catch {
     return undefined;
   }
+}
+
+/**
+ * Pure: whether two sets of edits say the same thing.
+ *
+ * Edits are a flat record apart from `splits`, which is an array of legs.
+ * Keys are sorted at every level, undefined keys are dropped, and values
+ * are compared by value — so two splits whose legs list their fields in
+ * a different order still compare equal.
+ */
+export function editsEqual(a: PreviewEdits, b: PreviewEdits): boolean {
+  // Stable stringify: keys are sorted at every level, so two splits whose
+  // legs list their fields in a different order still compare equal.
+  const stable = (value: unknown): string => {
+    if (Array.isArray(value)) return `[${value.map(stable).join(',')}]`;
+    if (value !== null && typeof value === 'object') {
+      const entries = Object.entries(value as Record<string, unknown>)
+        .filter(([, entry]) => entry !== undefined)
+        .sort(([left], [right]) => left.localeCompare(right));
+      return `{${entries
+        .map(([key, entry]) => `${JSON.stringify(key)}:${stable(entry)}`)
+        .join(',')}}`;
+    }
+    return JSON.stringify(value) ?? 'undefined';
+  };
+  return stable(a) === stable(b);
 }
 
 /**
@@ -489,17 +544,6 @@ export function toReviewRows(
 }
 
 /**
- * The budget's payees, in the shape the payload builder needs.
- */
-function payeeRefs(payees: readonly ReviewPayee[]): readonly ReviewPayeeRef[] {
-  return payees.map(p => ({
-    id: p.id,
-    name: p.name,
-    transfer_acct: p.transferAcct,
-  }));
-}
-
-/**
  * Attach a matched split's legs as DISPLAY context on a row.
  *
  * A row that matched a split already in the budget carries its real
@@ -561,14 +605,31 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
    * being written — a row accepted in that time is work, and the
    * re-resolve would throw it away.
    *
-   * The ref is kept in step by an effect, which runs after every
-   * change. The re-resolve happens at the end of a network round trip,
-   * so the ref is up to date by then.
+   * Every write goes through `commitState`, which assigns the ref
+   * synchronously before calling `setState`. There is deliberately NO
+   * passive effect copying `state` into the ref: a commit landing between
+   * render and effect flush would revert the ref to an older value, and
+   * `apply` (which reads the ref after awaiting the effects refresh) must
+   * see the edit the user just made rather than the last rendered state.
    */
   const stateRef = useRef<ImportPreviewState | null>(null);
-  useEffect(() => {
-    stateRef.current = state;
-  }, [state]);
+
+  /**
+   * Whether this review was picked up from a saved session.
+   *
+   * A resumed review holds the rows the user already approved, resolved
+   * against the budget as it was then. Re-resolving them against the
+   * budget as it is now — after a rule write, for example — would silently
+   * change the payees and flags the user agreed to. A fresh review starts
+   * from the file and is resolved normally.
+   */
+  const resumedRef = useRef(false);
+
+  /** Set the review state, and make it visible to same-tick readers. */
+  const commitState = useCallback((next: ImportPreviewState | null) => {
+    stateRef.current = next;
+    setState(next);
+  }, []);
 
   // The cursor is in a ref as well as in state.
   //
@@ -608,6 +669,12 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
   const [trustLevel, setTrustLevelState] = useState<TrustLevel>('cautious');
   const [payees, setPayees] = useState<readonly ReviewPayee[]>([]);
   const [accounts, setAccounts] = useState<readonly ReviewAccount[]>([]);
+  // `accounts` is loaded asynchronously. Until it has loaded, an empty list
+  // means "not fetched yet", NOT "the budget has no accounts" — pruning
+  // against it would delete every remembered identity. A flag (not length)
+  // distinguishes the two cases; a budget that really has zero accounts is
+  // skipped too, since there is no account list to prune against.
+  const accountsLoadedRef = useRef(false);
   const [categories, setCategories] = useState<readonly ReviewCategory[]>([]);
 
   /**
@@ -651,28 +718,25 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
   const ruleWriteRef = useRef(false);
 
   const [vendorMapRaw, setVendorMapRaw] = useCustomSyncedPref(VENDOR_MAP_PREF);
-  const [identityMapRaw, setIdentityMapRaw] = useCustomSyncedPref(
-    OFX_IDENTITY_MAP_PREF,
-  );
-  const identityMapRawRef = useRef(identityMapRaw);
+  const [identityMap, setIdentityMap] = useIdentityMap();
+  const identityMapRef = useRef(identityMap);
   useEffect(() => {
-    identityMapRawRef.current = identityMapRaw;
-  }, [identityMapRaw]);
+    identityMapRef.current = identityMap;
+  }, [identityMap]);
 
   // The standing warning, derived at hook level so it survives every
   // re-resolution of the rows and the vendor-map re-parse.
   const mismatch = useMemo(() => {
-    const map = readIdentityMap(identityMapRaw);
     // A remembered account that no longer exists cannot be a meaningful
     // "you imported this elsewhere" warning; skip it rather than naming a
-    // deleted account.
+    // deleted account. Closed accounts are still present in `accounts`.
     const live = new Map(
-      [...map].filter(([, entry]) =>
+      [...identityMap].filter(([, entry]) =>
         accounts.some(account => account.id === entry.accountId),
       ),
     );
     return findMismatch(live, ofxIdentities, accountId);
-  }, [identityMapRaw, ofxIdentities, accountId, accounts]);
+  }, [identityMap, ofxIdentities, accountId, accounts]);
 
   // Where a review is put aside when the user saves it.
   const { save: saveToStore, clear: clearFromStore } = useImportSession();
@@ -748,9 +812,40 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
    */
   const [ruleEffects, setRuleEffects] = useState<RuleEffects>(EMPTY_EFFECTS);
 
+  /**
+   * The newest rule effects, readable without waiting for a redraw.
+   *
+   * The effects are refreshed fire-and-forget after an edit, an undo or a
+   * rule write. `apply` can be invoked in the same tick, before React has
+   * rendered the state update, so it reads the ref rather than the state
+   * captured in its closure. The ref is assigned whenever the state is set.
+   */
+  const ruleEffectsRef = useRef<RuleEffects>(EMPTY_EFFECTS);
+
+  /**
+   * The outstanding effects refreshes, chained so `apply` can await all of
+   * them. A rejected refresh must not poison the chain: a later one still
+   * runs, and a later `apply` still waits for it.
+   */
+  const effectsInFlightRef = useRef<Promise<void>>(Promise.resolve());
+
   const [matchedTransactionIds, setMatchedTransactionIds] = useState<
     ReadonlyMap<string, string>
   >(new Map());
+
+  /**
+   * The budget's transactions keyed by account and FITID, as the lookup
+   * found them.
+   *
+   * The ordinary matches are computed when the file is parsed, before the
+   * user has edited anything. A duplicated FITID is the exception: which of
+   * its rows may update the transaction depends on which one the user
+   * edited, so `apply` recomputes that match with its live edits. It needs
+   * the lookup's answer for that. The answer is taken from the lookup when
+   * the file is parsed (or the review resumed) and reset on a re-parse; it
+   * is not refreshed while the review is open.
+   */
+  const importedRef = useRef<ImportedTransactions>(new Map());
 
   /**
    * The matched rows, as the preview reported them.
@@ -865,6 +960,7 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
         accountId,
         importedIds,
       });
+      importedRef.current = alreadyImported;
 
       const matched = new Map<string, string>(
         matchRowsToTransactions(rows, alreadyImported),
@@ -900,7 +996,7 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
             { rows: accountRows, trustLevel: trustLevelRef.current },
             {
               accountId,
-              payees: payeeRefs(payeeList),
+              payees: toPayeeRefs(payeeList),
               categories: categoryList.map(c => ({ id: c.id })),
             },
           ) as ImportTransactionEntity[],
@@ -1051,44 +1147,64 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
    * so asking about the whole file would be the same answer, more slowly.
    */
   const refreshEffectsFor = useCallback(
-    async (rows: readonly PreviewRow[]) => {
-      if (rows.length === 0) return;
+    (rows: readonly PreviewRow[]): Promise<void> => {
+      if (rows.length === 0) return Promise.resolve();
 
+      // Claim the request NOW, before the work is queued. If a newer
+      // refresh for the same row is requested while this one waits its
+      // turn, that row's id is overwritten here and this answer is
+      // recognised as stale when it finally arrives.
       const request = ++effectsRequestSeqRef.current;
       for (const row of rows) {
         effectsRequestsRef.current.set(rowKey(row), request);
       }
 
-      try {
-        const preview = await send('transactions-import', {
-          accountId,
-          transactions: buildPreviewPayload(
-            { rows, trustLevel: trustLevelRef.current },
-            {
-              accountId,
-              payees: payeeRefs(payees),
-              categories: categories.map(category => ({ id: category.id })),
-            },
-          ) as ImportTransactionEntity[],
-          isPreview: true,
-        });
+      const work = async () => {
+        // Coalesce: if every row has already been asked about again, this
+        // whole request is superseded — do not spend a network round trip
+        // on an answer nobody will use. This also keeps `apply`'s wait
+        // bounded to the newest requests instead of a queue of old ones.
+        if (
+          rows.every(
+            row => effectsRequestsRef.current.get(rowKey(row)) !== request,
+          )
+        ) {
+          return;
+        }
 
-        // The rows whose answer is stale: a newer request for one of them
-        // has been sent since, so this answer is not the newest one.
-        const stale = new Set(
-          rows
-            .filter(
-              row => effectsRequestsRef.current.get(rowKey(row)) !== request,
-            )
-            .map(row => rowKey(row)),
-        );
+        try {
+          const preview = await send('transactions-import', {
+            accountId,
+            transactions: buildPreviewPayload(
+              { rows, trustLevel: trustLevelRef.current },
+              {
+                accountId,
+                payees: toPayeeRefs(payees),
+                categories: categories.map(category => ({ id: category.id })),
+              },
+            ) as ImportTransactionEntity[],
+            isPreview: true,
+          });
 
-        const effects = ruleEffectsFor(preview.ruledTransactions ?? [], {
-          matchedRowKeys: new Set(matchedRef.current.keys()),
-        });
+          // The rows whose answer is stale: a newer request for one of
+          // them has been sent since, so this answer is not the newest
+          // one.
+          const stale = new Set(
+            rows
+              .filter(
+                row => effectsRequestsRef.current.get(rowKey(row)) !== request,
+              )
+              .map(row => rowKey(row)),
+          );
 
-        setRuleEffects(current => {
-          const next = new Map(current);
+          const effects = ruleEffectsFor(preview.ruledTransactions ?? [], {
+            matchedRowKeys: new Set(matchedRef.current.keys()),
+          });
+
+          // Compute the next effects OUTSIDE the state updater: the ref is
+          // assigned here so `apply` can read the newest effects in the
+          // same tick, and a state updater must stay a pure function.
+          const next = new Map(ruleEffectsRef.current);
           // The rows that were asked about are REPLACED, not merged: a
           // row that used to be ruled and no longer is must lose its
           // lock. Merging would keep the old entry, and the apply step
@@ -1103,33 +1219,40 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
             if (stale.has(key)) continue;
             next.set(key, rowEffects);
           }
-          return next;
-        });
+          ruleEffectsRef.current = next;
+          setRuleEffects(next);
 
-        // A rule can CREATE a payee, and the preview is where it is
-        // created — so the payee list the review holds is a moment out of
-        // date. The list is read again when the preview named a payee
-        // the review does not know.
-        const known = new Set(payees.map(payee => payee.id));
-        const unknown = (preview.ruledTransactions ?? []).some(
-          trans => typeof trans.payee === 'string' && !known.has(trans.payee),
-        );
-        if (unknown) {
-          const fresh = await send('payees-get');
-          setPayees(
-            fresh.map(payee => ({
-              id: payee.id,
-              name: payee.name,
-              transferAcct: payee.transfer_acct,
-            })),
+          // A rule can CREATE a payee, and the preview is where it is
+          // created — so the payee list the review holds is a moment out
+          // of date. The list is read again when the preview named a
+          // payee the review does not know.
+          const known = new Set(payees.map(payee => payee.id));
+          const unknown = (preview.ruledTransactions ?? []).some(
+            trans => typeof trans.payee === 'string' && !known.has(trans.payee),
           );
+          if (unknown) {
+            const fresh = await send('payees-get');
+            setPayees(
+              fresh.map(payee => ({
+                id: payee.id,
+                name: payee.name,
+                transferAcct: payee.transfer_acct,
+              })),
+            );
+          }
+        } catch (err) {
+          // The preview refuses some rows — a transfer whose target has
+          // no transfer payee. Such a row cannot be imported either way,
+          // and the apply step says so. The review carries on.
+          console.error('The rules could not be read for the row:', err);
         }
-      } catch (err) {
-        // The preview refuses some rows — a transfer whose target has no
-        // transfer payee. Such a row cannot be imported either way, and
-        // the apply step says so. The review carries on.
-        console.error('The rules could not be read for the row:', err);
-      }
+      };
+
+      // Chain every refresh so `apply` can await all of them, and so a
+      // rejection in one does not poison the chain for the next one.
+      const chained = effectsInFlightRef.current.then(work, work);
+      effectsInFlightRef.current = chained;
+      return chained;
     },
     [accountId, categories, payees],
   );
@@ -1167,6 +1290,10 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
      */
     async function loadSession(saved: ImportReviewSession) {
       try {
+        // The rows in a session were already resolved and approved. Mark
+        // the review so later operations (a rule write in particular) do
+        // not re-resolve them against the current budget.
+        resumedRef.current = true;
         const [payeeEntities, accountEntities, categoryEntities, ruleEntities] =
           await Promise.all([
             send('payees-get'),
@@ -1228,6 +1355,7 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
         // impossible — but the entries would still be held, so they are
         // dropped.
         fuzzyCache.clear();
+        accountsLoadedRef.current = accountList.length > 0;
         setAccounts(accountList);
         setCategories(categoryList);
         rulesRef.current = ruleEntities;
@@ -1267,7 +1395,7 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
         setOfxIdentities(saved.ofxIdentities ?? []);
         ofxIdentitiesRef.current = saved.ofxIdentities ?? [];
         const state = sessionToPreviewState(saved);
-        setState(state);
+        commitState(state);
         setTrustLevelState(saved.trustLevel);
         // The cursor has to be a row of THIS review: the session may
         // have been saved from a review with more rows.
@@ -1332,8 +1460,9 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
         }
 
         setMatchedTransactionIds(matched);
+        ruleEffectsRef.current = effects;
         setRuleEffects(effects);
-        setState(finalState);
+        commitState(finalState);
 
         setStatus('reviewing');
       } catch (err) {
@@ -1346,16 +1475,23 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
     async function load() {
       setStatus('parsing');
       setError(null);
+      // A re-parse must not prune identities against the PREVIOUS parse's
+      // account list: until the fresh load lands, that list is stale.
+      accountsLoadedRef.current = false;
       // A re-parse starts the review over: the decisions and edits from the
       // previous parse belong to rows that no longer exist.
       editedRowKeys.current = new Set();
       setMatchedTransactionIds(new Map());
+      importedRef.current = new Map();
       vendorChoices.current = new Map();
       undoStack.current = [];
       // A re-parse also forgets the file's identities: a parse that fails
       // after a previous review must not leave the old warning behind.
       setOfxIdentities([]);
       ofxIdentitiesRef.current = [];
+      // A fresh parse replaces a resumed review: its rows are resolved
+      // from the file, so they may be resolved again later.
+      resumedRef.current = false;
 
       // A review that is being PICKED UP rather than started.
       //
@@ -1464,6 +1600,7 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
         // The payee list changed: the cache's entries are for a list
         // that is gone.
         fuzzyCache.clear();
+        accountsLoadedRef.current = accountList.length > 0;
         setAccounts(accountList);
         setCategories(categoryList);
         rulesRef.current = ruleEntities;
@@ -1547,8 +1684,9 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
         // until the review is ready, so the rows were never visible
         // before the answers arrived.
         setMatchedTransactionIds(matched);
+        ruleEffectsRef.current = effects;
         setRuleEffects(effects);
-        setState(final);
+        commitState(final);
         setCursor(0);
 
         setStatus('reviewing');
@@ -1572,6 +1710,7 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
     session,
     lookupMatches,
     resolveOptsFor,
+    commitState,
     setCursor,
     // The cache never changes, but the effect clears it, so it is a
     // dependency the rule asks for.
@@ -1590,9 +1729,12 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
    * desktop UI sends when a split is edited.
    */
   const reconcileSplits = useCallback(
-    async (rows: readonly PreviewRow[]) => {
+    async (
+      rows: readonly PreviewRow[],
+      matched: ReadonlyMap<string, string>,
+    ) => {
       const parentIds = rows
-        .map(row => matchedTransactionIds.get(rowKey(row)))
+        .map(row => matched.get(rowKey(row)))
         .filter((id): id is string => !!id);
 
       if (parentIds.length === 0) return;
@@ -1617,9 +1759,10 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
       const added: TransactionEntity[] = [];
       const updated: SplitTransactionUpdate[] = [];
       const deleted: { id: string }[] = [];
+      const liveCategoryIds = new Set(categories.map(c => c.id));
 
       for (const row of rows) {
-        const parentId = matchedTransactionIds.get(rowKey(row));
+        const parentId = matched.get(rowKey(row));
         if (!parentId) continue;
         const parent = transactions.find(
           transaction => transaction.id === parentId,
@@ -1652,6 +1795,7 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
           parent,
           children: legsOf(parent),
           legs,
+          liveCategoryIds,
         });
         added.push(...reconciliation.added);
         updated.push(...reconciliation.updated);
@@ -1673,7 +1817,7 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
       });
       return true;
     },
-    [matchedTransactionIds],
+    [categories],
   );
 
   /**
@@ -1726,24 +1870,54 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
   const writeIdentityMap = useCallback(() => {
     const identities = ofxIdentitiesRef.current;
     if (identities.length === 0) return;
-    const raw = recordAccounts(
-      readIdentityMap(identityMapRawRef.current),
+    const nowIso = new Date().toISOString();
+    const { updates, removed } = recordIdentityEntries(
+      identityMapRef.current,
       identities,
       accountId,
-      new Date().toISOString(),
+      nowIso,
+      OFX_IDENTITY_CAP,
     );
-    setIdentityMapRaw(raw);
-  }, [accountId, setIdentityMapRaw]);
+
+    // Prune against the live account list on every write. Deleted accounts
+    // are the ones absent from the list; closed accounts are still present
+    // and are deliberately kept. Skip the account check until the list has
+    // actually loaded — an unloaded (or genuinely empty) budget must not
+    // have every remembered identity pruned as "deleted".
+    const liveAccountIds = accountsLoadedRef.current
+      ? new Set(accounts.map(account => account.id))
+      : undefined;
+    const next = new Map<string, IdentityEntry>(identityMapRef.current);
+    for (const [identity, entry] of updates) next.set(identity, entry);
+    // Cap evictions from `recordIdentityEntries` are removed explicitly.
+    for (const identity of removed) next.delete(identity);
+    // TTL/deleted-account evictions come back from `pruneIdentityMap` as
+    // `prunedRemoved`; the pruned map contains only the survivors. The diff
+    // between them is applied by `setIdentityMap`, which clears the keys of
+    // every identity we no longer want — so both removal paths end up in
+    // the same write, and no identity that was kept is touched.
+    const { kept: pruned, removed: prunedRemoved } = pruneIdentityMap(
+      next,
+      liveAccountIds,
+      Date.now(),
+    );
+    const final = new Map(pruned);
+    for (const identity of [...removed, ...prunedRemoved]) {
+      final.delete(identity);
+    }
+    setIdentityMap(final);
+  }, [accountId, accounts, setIdentityMap]);
 
   /**
    * Record the state as it is NOW, so the change that follows can be
    * undone.
    *
    * The snapshot is skipped when the top of the stack already holds this
-   * state. That is what makes it safe to call from inside a state
-   * updater: an updater that runs twice — React may do that — records the
-   * same change once, because the second run sees the state it just
-   * recorded.
+   * state. Several actions can be dispatched in one tick — two edits in
+   * the same keypress handler, or a re-run under StrictMode — and without
+   * the guard they would each snapshot the same state: one undo would
+   * then appear to do nothing, because it only walked back to an
+   * identical state.
    */
   const pushUndo = useCallback(
     (current: ImportPreviewState, cursor: number): UndoSnapshot | undefined => {
@@ -1769,39 +1943,37 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
       // the snapshot has to record where the user was, not where the
       // cursor ended up.
       const cursor = focusedIndexRef.current;
-      setState(current => {
-        if (!current) return current;
-        const row = current.rows[index];
-        if (!row) return current;
-        pushUndo(current, cursor);
-        return applyDecision(current, rowKey(row), decision);
-      });
+      const current = stateRef.current;
+      if (!current) return;
+      const row = current.rows[index];
+      if (!row) return;
+      pushUndo(current, cursor);
+      commitState(applyDecision(current, rowKey(row), decision));
     },
-    [pushUndo],
+    [commitState, pushUndo],
   );
 
   const decideAll = useCallback(
     (decision: PreviewDecision) => {
       const cursor = focusedIndexRef.current;
-      setState(current => {
-        if (!current) return current;
-        const pending = current.rows.filter(row => row.decision === 'pending');
-        if (pending.length === 0) return current;
-        // One snapshot for the whole bulk action, so one undo takes it
-        // all back.
-        pushUndo(current, cursor);
-        // The domain's `applyDecision` finds its row by key, so applying
-        // it once per row is quadratic in the number of rows. An import
-        // file has hundreds of rows at most, so this is cheap, and going
-        // around the domain helper would mean duplicating its rules here.
-        let next = current;
-        for (const row of pending) {
-          next = applyDecision(next, rowKey(row), decision);
-        }
-        return next;
-      });
+      const current = stateRef.current;
+      if (!current) return;
+      const pending = current.rows.filter(row => row.decision === 'pending');
+      if (pending.length === 0) return;
+      // One snapshot for the whole bulk action, so one undo takes it
+      // all back.
+      pushUndo(current, cursor);
+      // The domain's `applyDecision` finds its row by key, so applying
+      // it once per row is quadratic in the number of rows. An import
+      // file has hundreds of rows at most, so this is cheap, and going
+      // around the domain helper would mean duplicating its rules here.
+      let next = current;
+      for (const row of pending) {
+        next = applyDecision(next, rowKey(row), decision);
+      }
+      commitState(next);
     },
-    [pushUndo],
+    [commitState, pushUndo],
   );
   const edit = useCallback(
     (index: number, edits: PreviewEdits, opts?: EditOptions) => {
@@ -1809,48 +1981,67 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
       // The row as the user sees it. The state ref is kept in step with
       // what is on screen, and the row the user is editing IS the one on
       // screen.
-      const edited = stateRef.current?.rows[index];
-      setState(current => {
-        if (!current) return current;
-        const row = current.rows[index];
-        if (!row) return current;
-        pushUndo(current, cursor);
-        // Remember that the user touched this row, so the apply step can
-        // update the matched transaction in place.
-        editedRowKeys.current = new Set([
-          ...editedRowKeys.current,
-          rowKey(row),
-        ]);
+      const current = stateRef.current;
+      const edited = current?.rows[index];
+      if (!current || !edited) return;
+      // Confirming a field is an action, even when its value is the one
+      // the row already holds (an empty memo, for example). The editor
+      // needs the commit to move its chain on, but the review must not
+      // turn that into work: a no-op edit would write an UPDATE for an
+      // already-imported row, mark the row as touched and add an undo
+      // step that does nothing.
+      const mergedEdits = { ...edited.edits, ...edits };
+      // The memo editor confirms the value it SHOWS, which for a row the
+      // user has not touched is the bank memo (or nothing at all). That
+      // value is what "unchanged" means here: confirming an empty memo
+      // must not be mistaken for the user clearing a note, nor confirming
+      // the bank's own note for a new edit.
+      const currentValueEdits: PreviewEdits = { ...edited.edits };
+      if (edits.memo !== undefined) {
+        currentValueEdits.memo = edited.edits.memo ?? edited.memo ?? '';
+      }
+      if (editsEqual(mergedEdits, currentValueEdits)) return;
+      pushUndo(current, cursor);
+      // Remember that the user touched this row, so the apply step can
+      // update the matched transaction in place.
+      editedRowKeys.current = new Set([
+        ...editedRowKeys.current,
+        rowKey(edited),
+      ]);
 
-        // The user picked a payee for a vendor string the budget does not
-        // know. Remembering that is what the vendor map is for: the next
-        // import of the same file resolves to the same payee without
-        // asking.
-        const chosenId = opts?.chosenPayeeId;
-        if (chosenId) {
-          const payee = payees.find(candidate => candidate.id === chosenId);
-          const raw = row.payeeRaw.trim();
-          if (
-            payee &&
-            raw.length > 0 &&
-            normalizePayeeName(raw) !== normalizePayeeName(payee.name)
-          ) {
-            vendorChoices.current.set(rowKey(row), { raw, payeeId: chosenId });
-          }
+      // The user picked a payee for a vendor string the budget does not
+      // know. Remembering that is what the vendor map is for: the next
+      // import of the same file resolves to the same payee without
+      // asking. This stays AFTER the no-op check and AFTER pushUndo: a
+      // choice has to be recorded after the snapshot, or undo would put
+      // it straight back. Confirming a highlighted resolver match is NOT
+      // a no-op — `withPayee` adds `transferAccountId: ''` — so a
+      // first-time confirmation still teaches the map. Skipping here only
+      // means re-confirming a choice that was already recorded.
+      const chosenId = opts?.chosenPayeeId;
+      if (chosenId) {
+        const payee = payees.find(candidate => candidate.id === chosenId);
+        const raw = edited.payeeRaw.trim();
+        if (
+          payee &&
+          raw.length > 0 &&
+          normalizePayeeName(raw) !== normalizePayeeName(payee.name)
+        ) {
+          vendorChoices.current.set(rowKey(edited), { raw, payeeId: chosenId });
         }
+      }
 
-        return updateEdits(current, rowKey(row), edits);
-      });
+      // Commit synchronously: `apply` in the same tick reads the ref, not
+      // the state the last render captured.
+      commitState(updateEdits(current, rowKey(edited), mergedEdits));
 
       // A rule's outcome can depend on what the user just changed: a rule
       // that says "this payee is this category" fires on the payee. So the
       // engine is asked again about this row — otherwise a rule that
       // starts to apply would go on discarding the user's edit in silence.
-      if (edited) {
-        void refreshEffectsFor([{ ...edited, edits }]);
-      }
+      void refreshEffectsFor([{ ...edited, edits: mergedEdits }]);
     },
-    [pushUndo, payees, refreshEffectsFor],
+    [commitState, pushUndo, payees, refreshEffectsFor],
   );
 
   const isAlreadyImported = useCallback(
@@ -1906,7 +2097,7 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
     // points at a transaction it no longer matches would have that
     // transaction edited.
     setMatchedTransactionIds(last.matchedTransactionIds);
-    setState(last.state);
+    commitState(last.state);
     // The cursor goes back to where it was. Accepting a row moves it on,
     // so without this the undo leaves the user looking at the next row
     // while the row they undid is off screen.
@@ -1919,16 +2110,18 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
     // a rule that fired on the restored rows may not fire on the ones the
     // undo threw away, and the lock has to follow.
     void refreshEffectsFor(last.state.rows);
-  }, [refreshEffectsFor, setCursor]);
+  }, [commitState, refreshEffectsFor, setCursor]);
 
-  const setTrustLevel = useCallback((level: TrustLevel) => {
-    // The trust level only feeds the gate matrix, so it is applied to the
-    // existing state. Re-parsing would discard the user's decisions.
-    setTrustLevelState(level);
-    setState(currentState =>
-      currentState ? withTrustLevel(currentState, level) : currentState,
-    );
-  }, []);
+  const setTrustLevel = useCallback(
+    (level: TrustLevel) => {
+      // The trust level only feeds the gate matrix, so it is applied to the
+      // existing state. Re-parsing would discard the user's decisions.
+      setTrustLevelState(level);
+      const current = stateRef.current;
+      if (current) commitState(withTrustLevel(current, level));
+    },
+    [commitState],
+  );
 
   // The vendor map changed: resolve the rows again.
   //
@@ -1936,39 +2129,54 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
   // review opened was never used — the rows were resolved without it and
   // nothing resolved them again. The rows are resolved again now,
   // carrying the user's decisions and edits across, so nothing they did
-  // is lost.
+  // is lost. A resumed review is the exception: its rows were already
+  // approved and are not resolved again.
   useEffect(() => {
     // The review is not open, or it is on its way out: the apply writes
     // the map itself, and resolving again then would be work for a
     // review that is closing.
     if (!state || applyingRef.current) return;
+    // Read the synchronous truth, not the `state` that triggered this
+    // effect: an edit committed between render and effect flush would
+    // otherwise be lost from the re-resolved rows.
+    const current = stateRef.current;
+    if (!current) return;
     // The rows were resolved with this map already.
     if (resolvedMapRawRef.current === vendorMapRaw) return;
 
+    // Record the map as seen regardless: a resumed review keeps the rows
+    // the user approved, resolved against the budget as it was then.
+    // Resolving them again now would change what the user agreed to.
     resolvedMapRawRef.current = vendorMapRaw;
+    if (resumedRef.current) return;
 
     const next = rebuildPreviewState({
       base: baseRows.current,
-      previous: state,
+      previous: current,
       trustLevel: trustLevelRef.current,
       resolveOpts: resolveOptsFor(payees, accounts),
     });
-    setState(next);
-  }, [accounts, payees, resolveOptsFor, state, vendorMapRaw]);
+    commitState(next);
+  }, [accounts, commitState, payees, resolveOptsFor, state, vendorMapRaw]);
 
   /**
-   * Create a rule, or amend the one that already says it.
+   * Write a rule and refresh the review's copy of the budget.
    *
-   * **This is the only way the review creates a rule.** Nothing in the
-   * review learns on its own: picking a payee changes that transaction
-   * and nothing else. A rule exists because the user asked for one.
+   * Both rule entry points share this: `createRule` chooses the method
+   * (and may find there is nothing to write), while `updateRule` already
+   * knows the rule and the method. The write, the re-read and the
+   * resumed-vs-fresh refresh are identical for the two — widening an
+   * existing rule changes the budget exactly as amending one does.
+   *
+   * **The review never learns on its own.** Picking a payee changes that
+   * transaction and nothing else. A rule exists because the user asked
+   * for one.
    *
    * The rule is written with upstream's own handlers — `rule-add` for a
-   * new one, `rule-update` when one with the same conditions already
-   * exists. The second case matters: two rules with the same conditions
-   * are a tie, and upstream breaks the tie on the rule id, which is a
-   * random UUID. So the winner would be decided at random, and the
-   * review could not say which rule applied.
+   * new one, `rule-update` for an existing rule. The latter matters: two
+   * rules with the same conditions are a tie, and upstream breaks the
+   * tie on the rule id, which is a random UUID. So the winner would be
+   * decided at random, and the review could not say which rule applied.
    *
    * Three things happen after the write:
    *
@@ -1982,17 +2190,27 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
    *     not change, so it would serve an answer about a payee that is
    *     gone.
    *   - the rows are resolved again, carrying the user's decisions and
-   *     edits across.
+   *     edits across. A resumed review is the exception: its rows were
+   *     already resolved and approved before the review was put aside,
+   *     so only the rule effects are refreshed — re-resolving them would
+   *     change what the user agreed to.
    */
-  const createRule = useCallback(
-    (rule: ReviewRule): Promise<CreateRuleOutcome> => {
+  const writeRule = useCallback(
+    (
+      method: 'rule-add' | 'rule-update',
+      toWrite: ReviewRule | RuleEntity,
+      // An UPDATE of an existing rule must first check that the budget
+      // still says what the review saw when the offer was made. Runs
+      // INSIDE the write guard, so two updates cannot both pass it.
+      verify?: () => Promise<CreateRuleOutcome | undefined>,
+    ): Promise<CreateRuleOutcome> => {
       // There is nothing to re-resolve before the file has been parsed.
       if (!stateRef.current) return Promise.resolve('failed');
 
-      // One rule write at a time. Two at once would both read the same
-      // list of rules, and both would decide to ADD — and two rules
-      // with the same conditions are a tie that upstream breaks on the
-      // rule id, which is a random UUID.
+      // One rule write at a time. Two at once could both read the same
+      // list of rules and both decide to ADD — and two rules with the
+      // same conditions are a tie that upstream breaks on the rule id,
+      // which is a random UUID.
       if (ruleWriteRef.current) return Promise.resolve('busy');
       ruleWriteRef.current = true;
 
@@ -2001,12 +2219,10 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
       // would say the same thing, but the compiler cannot see which
       // values a callback depends on across one.
       const write = (async () => {
-        const { method, rule: toWrite } = ruleToWrite(rulesRef.current, rule);
-
-        // The rule already says this: there is nothing to write, and a
-        // write that changes nothing still takes a step in the undo
-        // history and still syncs.
-        if (method === 'none') return 'unchanged';
+        if (verify) {
+          const refusal = await verify();
+          if (refusal) return refusal;
+        }
 
         let result: RuleWriteResult | undefined;
         try {
@@ -2061,28 +2277,39 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
           transferAcct: p.transfer_acct,
         }));
 
-        // The payee list may have changed — a rule can create a payee —
-        // so the memo's entries are for a list that is gone. The
-        // fingerprint in the key makes a stale HIT impossible, but the
-        // entries would still be held, so they are dropped.
-        fuzzyCache.clear();
-        setPayees(payeeList);
+        if (resumedRef.current) {
+          // A resumed review holds rows the user already approved,
+          // resolved against the budget AS IT WAS THEN. Re-resolving them
+          // now would re-run the fuzzy payee matching and the file flags,
+          // silently changing what the user agreed to. The payee list
+          // still comes up to date for display; only the rule effects
+          // have to be asked about again.
+          setPayees(payeeList);
+          void refreshEffectsFor(stateRef.current?.rows ?? []);
+        } else {
+          // The payee list may have changed — a rule can create a payee —
+          // so the memo's entries are for a list that is gone. The
+          // fingerprint in the key makes a stale HIT impossible, but the
+          // entries would still be held, so they are dropped.
+          fuzzyCache.clear();
+          setPayees(payeeList);
 
-        const next = rebuildPreviewState({
-          base: baseRows.current,
-          // The work as it stands NOW, not as it stood when the write
-          // started.
-          previous: stateRef.current ?? undefined,
-          trustLevel: trustLevelRef.current,
-          resolveOpts: resolveOptsFor(payeeList, accounts),
-        });
-        setState(next);
+          const next = rebuildPreviewState({
+            base: baseRows.current,
+            // The work as it stands NOW, not as it stood when the write
+            // started.
+            previous: stateRef.current ?? undefined,
+            trustLevel: trustLevelRef.current,
+            resolveOpts: resolveOptsFor(payeeList, accounts),
+          });
+          commitState(next);
 
-        // The rules changed, so what they do to each row has to be asked
-        // for again. This is the whole point of writing a rule: the row
-        // the user was looking at is now under the rule's control, and
-        // the review has to say so.
-        void refreshEffectsFor(next.rows);
+          // The rules changed, so what they do to each row has to be asked
+          // for again. This is the whole point of writing a rule: the row
+          // the user was looking at is now under the rule's control, and
+          // the review has to say so.
+          void refreshEffectsFor(next.rows);
+        }
 
         return 'created';
       })();
@@ -2099,7 +2326,74 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
           ruleWriteRef.current = false;
         });
     },
-    [accounts, fuzzyCache, refreshEffectsFor, resolveOptsFor],
+    [accounts, commitState, fuzzyCache, refreshEffectsFor, resolveOptsFor],
+  );
+
+  /**
+   * Create a rule, or amend the one that already says it.
+   *
+   * Nothing in the review learns on its own: a rule exists because the
+   * user asked for one. `ruleToWrite` decides whether that means an ADD,
+   * an UPDATE (a rule with the same conditions already exists), or NO
+   * write at all (the rule already says exactly this).
+   */
+  const createRule = useCallback(
+    (rule: ReviewRule): Promise<CreateRuleOutcome> => {
+      const { method, rule: toWrite } = ruleToWrite(
+        rulesRef.current,
+        rule,
+        payees,
+      );
+      // A write that changes nothing still takes a step in the undo
+      // history and still syncs, so there is no write at all.
+      if (method === 'none') return Promise.resolve('unchanged');
+      return writeRule(method, toWrite);
+    },
+    [writeRule, payees],
+  );
+
+  /**
+   * Update an existing rule in place, keeping its id.
+   *
+   * A WIDEN is not a create: the rule already exists, and the only thing
+   * changing is its vendor condition. Picking the widen item is the
+   * user's explicit confirmation, so there is no second prompt here.
+   */
+  const updateRule = useCallback(
+    (
+      rule: RuleEntity,
+      original: Pick<
+        RuleEntity,
+        'stage' | 'conditionsOp' | 'conditions' | 'actions'
+      >,
+    ): Promise<CreateRuleOutcome> =>
+      writeRule('rule-update', rule, async () => {
+        // Read the budget NOW, not the review's cached copy: another
+        // device — or upstream's own rule editor — may have changed the
+        // rule since this review opened. Widening must not overwrite it.
+        let fresh: unknown;
+        try {
+          fresh = await send('rules-get');
+        } catch (err) {
+          // Not being able to READ is not evidence of a change: say the
+          // write failed, not that the rule changed.
+          console.error('The rule could not be checked before updating:', err);
+          return 'failed';
+        }
+        const current = (fresh as readonly RuleEntity[] | undefined)?.find(
+          candidate => candidate.id === rule.id,
+        );
+        if (
+          !current ||
+          current.stage !== original.stage ||
+          !sameConditions(current, original) ||
+          !sameActions(current, original)
+        ) {
+          return 'stale-rule';
+        }
+        return undefined;
+      }),
+    [writeRule],
   );
 
   const apply = useCallback(async (): Promise<boolean> => {
@@ -2109,19 +2403,112 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
     // without a FITID has no dedup key to protect it.
     if (applyingRef.current) return false;
     // There is nothing to apply before the file has been parsed, or after
-    // parsing failed.
-    if (!state) return false;
+    // parsing failed. The ref is the synchronous truth: an edit in the
+    // same tick as this keypress has already been committed to it.
+    if (!stateRef.current) return false;
     applyingRef.current = true;
 
     setStatus('applying');
     setError(null);
 
     let didChange = false;
+    // Declared outside the `try`: the success path after the `finally`
+    // writes the maps from the state the user actually reviewed.
+    let liveState: ImportPreviewState;
+    // A successful apply that changed the budget navigates away. The
+    // reentrancy guard must STAY latched in that case: a second Ctrl+S in
+    // the gap before the navigation would re-run apply on the same state
+    // and import the rows twice. Failure and no-change paths release it so
+    // the user can retry.
+    let latched = false;
+    // What the duplicated-FITID rows cost the user, computed while the
+    // payload is built and surfaced only if the apply succeeds.
+    //
+    // A successful, changing apply navigates away from the review page, so
+    // a message held in hook state would never be seen. It goes out as an
+    // app notification instead, which survives the navigation.
+    let unappliedDuplicates = 0;
+    const warnAboutDuplicates = () => {
+      if (unappliedDuplicates === 0) return;
+      const message =
+        unappliedDuplicates === 1
+          ? t(
+              'One edited row shares a transaction id with another row and was not applied',
+            )
+          : t(
+              '{{amount}} edited rows share a transaction id with another row and were not applied',
+              { amount: unappliedDuplicates },
+            );
+      dispatch(
+        addNotification({
+          notification: { type: 'warning', message },
+        }),
+      );
+    };
 
     try {
+      // An edit, an undo or a rule write can kick off a fire-and-forget
+      // effects refresh. A keypress right after one of those must use the
+      // refreshed effects, not the state the apply closure captured, so
+      // every refresh still in flight is awaited first.
+      await effectsInFlightRef.current;
+
+      // Read the state AFTER the wait: an edit/undo/rule write that
+      // happened just before the keypress is committed to the ref
+      // synchronously, so the payload, the split reconciliation and the
+      // maps written on success all describe what the user actually saw.
+      const currentState = stateRef.current;
+      if (!currentState) return false;
+      liveState = currentState;
+
       const livePayeeNames = new Set(
         payees.map(payee => normalizePayeeName(payee.name)),
       );
+      // A rule can name a hidden transfer payee, which makes the row a
+      // transfer the resolver never saw. The gate needs to see that so
+      // `unknown-payee` does not hold the row.
+      const references = toPayeeRefs(payees);
+      const gateOpts = {
+        livePayeeNames,
+        isRuledTransfer: isRuledTransfer(ruleEffectsRef.current, references),
+      };
+
+      // The gate's answer is needed twice below — to decide which duplicate
+      // row is eligible, and to decide which split rows may be reconciled.
+      // Compute it once so both places apply the SAME predicate.
+      const evaluations = new Map<string, ReturnType<typeof evaluateRow>>();
+      const eligibleRowKeys = new Set<string>();
+      for (const row of liveState.rows) {
+        const evaluation = evaluateRow(row, liveState.trustLevel, gateOpts);
+        evaluations.set(rowKey(row), evaluation);
+        if (duplicateBypassAllowed(row, evaluation, liveState.trustLevel)) {
+          eligibleRowKeys.add(rowKey(row));
+        }
+      }
+
+      // Which duplicate-FITID row may update the existing transaction? That
+      // depends on the edits the user made WHILE the review was open, so it
+      // cannot be decided at parse time. Recompute it here with the live
+      // edits and gate answers, then add it to the matches the lookup
+      // already found (which still owns every row with a unique FITID and
+      // the preview's FITID-less matches).
+      //
+      // A dropped or otherwise held edited row cannot claim the match, so a
+      // later eligible edited row can still be applied. Every other row
+      // with that FITID stays unmatched: it keeps the ordinary import path
+      // and the warning below says its edit was lost.
+      const duplicateMatches = matchRowsToTransactions(
+        liveState.rows,
+        importedRef.current,
+        {
+          editedRowKeys: editedRowKeys.current,
+          eligibleRowKeys,
+        },
+      );
+      const effectiveMatched = new Map([
+        ...matchedTransactionIds,
+        ...duplicateMatches,
+      ]);
 
       // A row the user SPLIT and that is already in the budget is
       // reconciled: the legs are rewritten, the parent is updated, and the
@@ -2133,16 +2520,19 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
       // report success. The reconciliation does what upstream's own
       // desktop UI does when a split is edited: it rewrites the legs and
       // sends the difference.
-      const splitRows = state.rows.filter(row => {
+      const splitRows = liveState.rows.filter(row => {
         if (!isSplitRow(row.edits)) return false;
-        // A row that is thrown away, or that the gate holds back, does
-        // not land at all, so it cannot lose a split.
-        if (row.decision === 'drop') return false;
-        const evaluation = evaluateRow(row, state.trustLevel, {
-          livePayeeNames,
-        });
-        if (!evaluation.willImport) return false;
-        return matchedTransactionIds.has(rowKey(row));
+        const evaluation = evaluations.get(rowKey(row));
+        if (!evaluation) return false;
+        // The chosen duplicate row is allowed past the `duplicate` gate
+        // ONLY through the same narrow predicate the update path uses. A
+        // split is written straight to the budget by reconciliation, so a
+        // broader check here could write a row the update path refused.
+        const duplicateAllowed =
+          duplicateMatches.has(rowKey(row)) &&
+          duplicateBypassAllowed(row, evaluation, liveState.trustLevel);
+        if (!evaluation.willImport && !duplicateAllowed) return false;
+        return effectiveMatched.has(rowKey(row));
       });
 
       // ---- Phase 1: build -------------------------------------------
@@ -2158,12 +2548,14 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
       //
       // Every row of the file goes into the account the review was opened
       // for, so there is one payload.
-      const { updates } = buildUpdatePayload(state, {
+      const { updates } = buildUpdatePayload(liveState, {
         accountId,
-        matchedTransactionIds,
-        payees: payeeRefs(payees),
+        matchedTransactionIds: effectiveMatched,
+        payees: toPayeeRefs(payees),
         categories: categories.map(c => ({ id: c.id })),
         editedRowKeys: editedRowKeys.current,
+        allowDuplicateEditRowKeys: new Set(duplicateMatches.keys()),
+        ruleEffects: ruleEffectsRef.current,
       });
 
       // The rows that are about to be updated are excluded from the
@@ -2178,14 +2570,26 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
         updatedRowKeys.add(rowKey(row));
       }
 
-      const payload = buildApplyPayload(state, {
+      // The edited duplicate rows whose edits were actually written: the
+      // direct updates above and the split reconciliations. Everything else
+      // with a repeated FITID went to the import, where its edits are lost.
+      const appliedRowKeys = new Set(updatedRowKeys);
+      unappliedDuplicates = countUnappliedEditedDuplicates({
+        rows: liveState.rows,
+        editedRowKeys: editedRowKeys.current,
+        appliedRowKeys,
+      });
+
+      const payload = buildApplyPayload(liveState, {
         accountId,
-        payees: payeeRefs(payees),
+        payees: toPayeeRefs(payees),
         categories: categories.map(c => ({ id: c.id })),
         updatedRowKeys,
         // A field a rule controls goes out with the RULE's value, so the
-        // payload agrees with what the review showed.
-        ruleEffects,
+        // payload agrees with what the review showed. Read the ref, not
+        // the state captured in the closure: an edit just before the
+        // apply may have refreshed the effects without a redraw yet.
+        ruleEffects: ruleEffectsRef.current,
       });
 
       // ---- Phase 2: write -------------------------------------------
@@ -2195,7 +2599,8 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
       if (splitRows.length > 0) {
         // Whether anything was written is what the review reports, so the
         // reconciliation says so rather than the review assuming it.
-        didChange = (await reconcileSplits(splitRows)) || didChange;
+        didChange =
+          (await reconcileSplits(splitRows, effectiveMatched)) || didChange;
       }
 
       // A payee the user named that no existing payee matches has to be
@@ -2247,11 +2652,15 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
         // so this is a SUCCESS, not a failure with nothing to do.
         setStatus('reviewing');
         if (didChange) {
-          writeVendorMap(state);
+          writeVendorMap(liveState);
           writeIdentityMap();
+          warnAboutDuplicates();
           // The work is in the budget now, so there is nothing left to
           // pick up later.
           clearFromStore();
+          // The page is about to navigate away: keep the guard latched so
+          // a second Ctrl+S in the gap cannot import the same rows again.
+          latched = true;
           onImported?.(true);
           return true;
         }
@@ -2353,6 +2762,10 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
       // — not from the absence of errors. A payload of only dropped rows
       // imports nothing.
       didChange = didChange || added.length > 0 || updated.length > 0;
+      // The success path below navigates away. Latch the guard here so the
+      // `finally` keeps it set: a second Ctrl+S in the gap would import the
+      // same rows twice.
+      latched = didChange;
     } catch (err) {
       setStatus('reviewing');
       // A split that does not fit its row is reported in the user's
@@ -2371,7 +2784,9 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
       setError(err instanceof Error ? err.message : t('The import failed'));
       return false;
     } finally {
-      applyingRef.current = false;
+      // Only release the guard when nothing was written. A successful,
+      // changing apply keeps it latched until the page navigates away.
+      if (!latched) applyingRef.current = false;
     }
 
     setStatus('reviewing');
@@ -2382,8 +2797,9 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
       // The map is written HERE and not while the review is open: writing
       // the preference re-parses the file and throws away the very
       // decisions that produced the entries.
-      writeVendorMap(state);
+      writeVendorMap(liveState);
       writeIdentityMap();
+      warnAboutDuplicates();
       onImported?.(true);
       return true;
     }
@@ -2402,8 +2818,6 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
     dispatch,
     matchedTransactionIds,
     reconcileSplits,
-    ruleEffects,
-    state,
     payees,
     onImported,
     t,
@@ -2462,14 +2876,19 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
     // The gate needs the live payee names to tell whether a payee the user
     // picked still has to be created.
     const livePayeeNames = new Set(payees.map(p => normalizePayeeName(p.name)));
-    const opts = { livePayeeNames };
+    const opts = {
+      livePayeeNames,
+      // A ruled transfer has an existing payee, so it is not held by the
+      // payee-uncertainty flags.
+      isRuledTransfer: isRuledTransfer(ruleEffects, toPayeeRefs(payees)),
+    };
 
     // The rows are evaluated ONCE: the summary reads the same evaluations
     // the badges do.
     const map = evaluateRows(state, opts);
 
     return { summary: summarize(state, map), evaluations: map };
-  }, [state, payees]);
+  }, [state, payees, ruleEffects]);
 
   /**
    * Read the rules again, and ask the engine what they do to every row.
@@ -2532,6 +2951,7 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
     undo,
     setTrustLevel,
     createRule,
+    updateRule,
     saveSession,
     apply,
     close,

@@ -91,6 +91,43 @@ export function HelpOverlay() {
             <Text>{HELP_LABELS[binding.action]}</Text>
           </View>
         ))}
+        {/* The editors own their keys while they are open: the review's
+            own bindings are switched off, so these are not in the KEYMAP
+            and cannot be shown as keymap rows. They are listed here,
+            statically, so they are still discoverable. */}
+        <View
+          data-testid="import-review-help-editors"
+          style={{
+            gap: 4,
+            marginTop: 8,
+            paddingTop: 8,
+            borderTop: `1px solid ${theme.tableBorder}`,
+            // Without this, `View`'s min-height: 0 lets the whole block
+            // collapse when the body is full; its border then paints
+            // across the heading and the paragraphs spill over the hint.
+            flexShrink: 0,
+          }}
+        >
+          <Text
+            data-testid="import-review-help-editors-heading"
+            style={{
+              color: theme.tableHeaderText,
+              fontWeight: 700,
+              fontSize: 13,
+              lineHeight: '18px',
+              marginBottom: 4,
+              flexShrink: 0,
+            }}
+          >
+            <Trans>In the editors</Trans>
+          </Text>
+          <Text style={{ color: theme.pageTextSubdued, flexShrink: 0 }}>
+            <Trans>Ctrl+Enter to save a split or transfer</Trans>
+          </Text>
+          <Text style={{ color: theme.pageTextSubdued, flexShrink: 0 }}>
+            <Trans>Escape to cancel</Trans>
+          </Text>
+        </View>
         <View
           style={{
             gap: 4,

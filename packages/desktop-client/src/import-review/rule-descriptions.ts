@@ -1,4 +1,5 @@
 import type { RuleEntity } from '@actual-app/core/types/models/rule';
+import type { TFunction } from 'i18next';
 
 /**
  * The names the review knows, for describing a rule in words.
@@ -51,15 +52,35 @@ function valueText(value: unknown): string {
 function describeCondition(
   condition: RuleEntity['conditions'][number],
   names: RuleNames,
+  t: TFunction,
 ): string {
   const value = valueText(condition.value);
+  let text = value;
   switch (condition.field) {
     case 'payee':
-      return names.payeeNames.get(value) ?? value;
+      text = names.payeeNames.get(value) ?? value;
+      break;
     case 'category':
-      return names.categoryNames.get(value) ?? value;
+      text = names.categoryNames.get(value) ?? value;
+      break;
     default:
-      return value;
+      break;
+  }
+
+  // The operator is part of what the rule says: "contains X" matches many
+  // vendors, and "matches X" uses a pattern. Saying just "X" would claim an
+  // exact match the rule never made. The whole phrase is passed to `t` as
+  // a literal so the extractor can find it; only the name/value is an
+  // interpolation.
+  switch (condition.op) {
+    case 'is':
+      return text;
+    case 'contains':
+      return t('contains {{value}}', { value: text });
+    case 'matches':
+      return t('matches {{value}}', { value: text });
+    default:
+      return text;
   }
 }
 
@@ -91,16 +112,22 @@ function describeAction(
  * **A rule with more than one condition or more than one action is not
  * described.** The "from → to" form says one thing matching one thing,
  * and a rule that matches three things and sets two cannot be said that
- * way without lying. Neither can a "contains" condition or a "prepend
- * notes" action: those are not "is → set". The caller shows the rule's
+ * way without lying. Neither can a "prepend notes" action: that is not a
+ * "set", and would read as a replacement. The caller shows the rule's
  * field instead, which is the truth the review knows for certain.
  *
- * The rules the review writes use `is` conditions and `set` actions (the
- * transfer rule has two conditions), so they are always described.
+ * The condition may be `is`, `contains` or `matches`; its words say how
+ * broadly the rule matches. The rules the review writes use `set` actions
+ * (the transfer rule has two conditions), so transfer rules are not
+ * described here.
+ *
+ * `t` is passed in, as in the other pure label helpers, so the literal
+ * strings below are visible to the translation extractor.
  */
 export function describeRule(
   rule: RuleEntity,
   names: RuleNames,
+  t: TFunction,
 ): RuleDescription | undefined {
   if (rule.conditions.length !== 1 || rule.actions.length !== 1) {
     return undefined;
@@ -109,14 +136,13 @@ export function describeRule(
   const [action] = rule.actions;
   if (!condition || !action) return undefined;
 
-  // Only "is X → set Y" is a from → to sentence. "contains X" would read
-  // as an exact match, and "prepend notes" would read as a replacement;
-  // both would describe a rule the review does not understand. The
-  // caller falls back to the field it knows the rule owns.
-  if (condition.op !== 'is' || action.op !== 'set') return undefined;
+  // Only a "set" action reads as a replacement. Any other action would
+  // describe a rule the review does not understand; the caller falls back
+  // to the field it knows the rule owns.
+  if (action.op !== 'set') return undefined;
 
   return {
-    from: describeCondition(condition, names),
+    from: describeCondition(condition, names, t),
     to: describeAction(action, names),
   };
 }

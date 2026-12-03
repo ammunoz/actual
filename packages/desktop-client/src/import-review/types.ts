@@ -3,8 +3,9 @@
  *
  * The domain types (flags, rows, resolver results) live in the core layer
  * and are re-exported here so the UI imports from one place. This file adds
- * only the types that are genuinely client-side: the shape of the apply
- * payload and the review UI's own state.
+ * only what is genuinely client-side: the shape of the apply payload, the
+ * review UI's own state, and the one shared payee adapter (`toPayeeRefs`)
+ * that every payee-aware helper needs.
  */
 
 import type {
@@ -20,6 +21,36 @@ import type {
   TrustLevel,
   VendorMap,
 } from '@actual-app/core/server/transactions/import/review/index';
+
+/**
+ * A budget payee, as the payload builder and the transfer helpers need it.
+ *
+ * Lives here rather than in `build-payload` so modules that only need to
+ * resolve a transfer (such as `rule-effects`) do not depend on the payload
+ * builder just for a type.
+ */
+export type ReviewPayeeRef = {
+  id: string;
+  name: string;
+  /** Set for the hidden per-account payee Actual keeps for transfers. */
+  transfer_acct?: string | null;
+};
+
+/**
+ * The budget's payees in the shape the payload builder and rule helpers
+ * need. The review spells the transfer account `transferAcct`; those
+ * helpers spell it `transfer_acct`, so the two lists are adapted once at
+ * the boundary rather than at every call site.
+ */
+export function toPayeeRefs(
+  payees: readonly ReviewPayee[],
+): readonly ReviewPayeeRef[] {
+  return payees.map(p => ({
+    id: p.id,
+    name: p.name,
+    transfer_acct: p.transferAcct,
+  }));
+}
 
 export type {
   Flag,
@@ -148,10 +179,3 @@ export const KEYBOARD_MODE_PREF = 'import-review.keyboard-mode';
  * The synced preference that holds the vendor dictionary.
  */
 export const VENDOR_MAP_PREF = 'import-review.vendor-map';
-
-/**
- * The synced preference holding the map from OFX account identities to the
- * accounts they were last imported into. A warning aid and a picker default,
- * not a rule: it never changes where rows are imported.
- */
-export const OFX_IDENTITY_MAP_PREF = 'import-review.ofx-identity-map';

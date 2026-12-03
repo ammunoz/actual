@@ -12,11 +12,18 @@ import { View } from '@actual-app/components/view';
 
 import { Modal, ModalHeader } from '#components/common/Modal';
 
+import { shouldIgnoreKeyEvent } from './keymap';
+
 export type LeaveImportModalProps = {
   /** How many rows the user decided. */
   decided: number;
   /** How many rows the user edited. */
   edited: number;
+  /**
+   * Why saving failed, if it did. Shown inside the dialog: the page's own
+   * notice sits behind the modal and would be invisible to the user.
+   */
+  error?: string;
   /** Stay on the review. */
   onKeep: () => void;
   /** Persist the review to the session, then leave. */
@@ -39,6 +46,7 @@ export function LeaveImportModal({
   onKeep,
   onSaveAndLeave,
   onDiscardAndLeave,
+  error,
 }: LeaveImportModalProps) {
   const { t } = useTranslation();
   const keepRef = useRef<HTMLButtonElement>(null);
@@ -64,7 +72,16 @@ export function LeaveImportModal({
   // The review used to show its confirmation as an in-page pane whose own
   // Escape binding went back to the review. Keep that behaviour: Escape
   // here means "keep reviewing", never "discard".
-  useHotkeys('escape', onKeep, { enableOnFormTags: true });
+  useHotkeys(
+    'escape',
+    event => {
+      // Escape confirms/cancels an IME composition. Staying on the review
+      // must not be triggered by a composition keystroke.
+      if (shouldIgnoreKeyEvent(event)) return;
+      onKeep();
+    },
+    { enableOnFormTags: true },
+  );
 
   return (
     <Modal
@@ -93,6 +110,11 @@ export function LeaveImportModal({
                 review first.
               </Trans>
             </Paragraph>
+            {error ? (
+              <Text role="alert" style={{ color: theme.errorText }}>
+                {error}
+              </Text>
+            ) : null}
             <View
               style={{
                 flexDirection: 'row',
