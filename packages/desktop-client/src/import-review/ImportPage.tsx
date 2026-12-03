@@ -1356,7 +1356,7 @@ export function ImportPage({
   const renderRuleLine = (effect: RuleEffect) => {
     const rule = review.rules.find(candidate => candidate.id === effect.ruleId);
     const described = rule
-      ? describeRule(rule, { payeeNames, categoryNames })
+      ? describeRule(rule, { payeeNames, categoryNames }, t)
       : undefined;
     return (
       <OwnershipRow
@@ -1535,7 +1535,7 @@ export function ImportPage({
       const field = focusedEffects.find(
         effect => effect.ruleId === ruleId,
       )?.field;
-      const described = describeRule(rule, { payeeNames, categoryNames });
+      const described = describeRule(rule, { payeeNames, categoryNames }, t);
       items.push({
         kind: 'edit',
         id: `rule-${ruleId}`,
