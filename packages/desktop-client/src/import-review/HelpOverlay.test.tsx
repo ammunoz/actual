@@ -19,6 +19,17 @@ describe('the help overlay', () => {
     expect(screen.getByText(/not all-or-nothing/)).toBeInTheDocument();
   });
 
+  it('says the shortcuts follow US key positions', () => {
+    // Shift+4 and ? are matched by key CODE, not by the character printed
+    // on the cap, so a non-US layout needs to be told what the keys are.
+    render(<HelpOverlay />);
+
+    expect(
+      screen.getByText(/physical key positions of a US keyboard/),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/Shift\+4/)).toBeInTheDocument();
+  });
+
   it('lists every key the review understands', () => {
     render(<HelpOverlay />);
 

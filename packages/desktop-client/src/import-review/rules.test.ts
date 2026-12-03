@@ -11,7 +11,10 @@ import type {
   ReviewCategory,
   ReviewPayee,
 } from '@actual-app/core/server/transactions/import/review/index';
-import type { RuleEntity } from '@actual-app/core/types/models/rule';
+import type {
+  RuleConditionEntity,
+  RuleEntity,
+} from '@actual-app/core/types/models/rule';
 
 import {
   alreadySets,
@@ -25,6 +28,7 @@ import {
   payeeToCategoryRule,
   rankScore,
   rowPayeeTarget,
+  ruleAppliesToRaw,
   rulesForRow,
   ruleToWrite as ruleToWriteImpl,
   sameConditions,
@@ -1051,5 +1055,251 @@ describe('the warning about coexisting payee rules', () => {
         transferWithOneCondition,
       ),
     ).toBe('undecided');
+  });
+});
+
+describe('ruleAppliesToRaw', () => {
+  const row = { accountId: 'a-1', payeeRaw: 'Demo Coffee Shop Downtown' };
+
+  function rule(
+    conditions: RuleEntity['conditions'],
+    conditionsOp: RuleEntity['conditionsOp'] = 'and',
+  ): RuleEntity {
+    return {
+      id: 'rule-1',
+      stage: null,
+      conditionsOp,
+      conditions,
+      actions: [{ op: 'set', field: 'payee', value: 'p-coffee' }],
+    };
+  }
+
+  it('matches an exact vendor condition case-insensitively', () => {
+    expect(
+      ruleAppliesToRaw(
+        rule([
+          {
+            op: 'is',
+            field: 'imported_payee',
+            value: 'demo coffee shop downtown',
+          },
+        ]),
+        row,
+      ),
+    ).toBe(true);
+  });
+
+  it('matches a contains condition whose value is a substring', () => {
+    expect(
+      ruleAppliesToRaw(
+        rule([{ op: 'contains', field: 'imported_payee', value: 'COFFEE' }]),
+        row,
+      ),
+    ).toBe(true);
+  });
+
+  it('does not match a contains condition whose value is not a substring', () => {
+    expect(
+      ruleAppliesToRaw(
+        rule([{ op: 'contains', field: 'imported_payee', value: 'Tea' }]),
+        row,
+      ),
+    ).toBe(false);
+  });
+
+  it('does not try to interpret a matches condition', () => {
+    expect(
+      ruleAppliesToRaw(
+        rule([{ op: 'matches', field: 'imported_payee', value: '^Demo.*$' }]),
+        row,
+      ),
+    ).toBe(false);
+  });
+
+  it("matches a transfer rule scoped to the row's account", () => {
+    expect(
+      ruleAppliesToRaw(
+        rule([
+          { op: 'is', field: 'account', value: 'a-1', type: 'id' },
+          { op: 'is', field: 'imported_payee', value: 'Demo Coffee Shop' },
+        ]),
+        { accountId: 'a-1', payeeRaw: 'Demo Coffee Shop' },
+      ),
+    ).toBe(true);
+    expect(
+      ruleAppliesToRaw(
+        rule([
+          { op: 'is', field: 'account', value: 'a-1', type: 'id' },
+          { op: 'contains', field: 'imported_payee', value: 'Coffee Shop' },
+        ]),
+        row,
+      ),
+    ).toBe(true);
+  });
+
+  it('does not match a transfer rule scoped to another account', () => {
+    expect(
+      ruleAppliesToRaw(
+        rule([
+          { op: 'is', field: 'account', value: 'a-2', type: 'id' },
+          { op: 'contains', field: 'imported_payee', value: 'Coffee' },
+        ]),
+        row,
+      ),
+    ).toBe(false);
+  });
+
+  it('covers no raw vendor when there is no vendor condition', () => {
+    expect(
+      ruleAppliesToRaw(
+        rule([{ op: 'is', field: 'payee', value: 'p-coffee', type: 'id' }]),
+        row,
+      ),
+    ).toBe(false);
+  });
+
+  it('does not match a row with an empty vendor string', () => {
+    expect(
+      ruleAppliesToRaw(
+        rule([{ op: 'contains', field: 'imported_payee', value: '' }]),
+        { accountId: 'a-1', payeeRaw: '  ' },
+      ),
+    ).toBe(false);
+  });
+
+  it('does not claim a match when a condition it cannot decide is present', () => {
+    // A category (or amount, or payee) condition could exclude this row
+    // even though the vendor matches. Saying a rule matches when it might
+    // not would be worse than saying nothing.
+    expect(
+      ruleAppliesToRaw(
+        rule([
+          { op: 'is', field: 'category', value: 'c-coffee', type: 'id' },
+          {
+            op: 'is',
+            field: 'imported_payee',
+            value: 'Demo Coffee Shop Downtown',
+          },
+        ]),
+        row,
+      ),
+    ).toBe(false);
+  });
+
+  it('does not claim a match when a vendor operator is unsupported', () => {
+    // `isNot` would be TRUE for most rows, but the helper does not
+    // interpret it: deciding it from raw data would be guessing. The
+    // cast is deliberate — we are testing a shape the type system
+    // disallows, to pin that the helper refuses it at runtime too.
+    expect(
+      ruleAppliesToRaw(
+        rule([
+          {
+            op: 'isNot',
+            field: 'imported_payee',
+            value: 'Another Vendor',
+          } as unknown as RuleConditionEntity,
+        ]),
+        row,
+      ),
+    ).toBe(false);
+  });
+
+  it('does not claim a match when an account operator is unsupported', () => {
+    expect(
+      ruleAppliesToRaw(
+        rule([
+          { op: 'contains', field: 'account', value: 'a-1' },
+          { op: 'contains', field: 'imported_payee', value: 'Coffee' },
+        ]),
+        row,
+      ),
+    ).toBe(false);
+  });
+
+  it('matches an account oneOf whose list contains the row account', () => {
+    expect(
+      ruleAppliesToRaw(
+        rule([
+          { op: 'oneOf', field: 'account', value: ['a-2', 'a-1'] },
+          { op: 'contains', field: 'imported_payee', value: 'Coffee' },
+        ]),
+        row,
+      ),
+    ).toBe(true);
+    expect(
+      ruleAppliesToRaw(
+        rule([
+          { op: 'oneOf', field: 'account', value: ['a-2', 'a-3'] },
+          { op: 'contains', field: 'imported_payee', value: 'Coffee' },
+        ]),
+        row,
+      ),
+    ).toBe(false);
+  });
+
+  it('does not claim a match for a nested condition group', () => {
+    expect(
+      ruleAppliesToRaw(
+        rule([
+          {
+            op: 'is',
+            field: 'imported_payee',
+            value: 'Demo Coffee Shop Downtown',
+            conditionsOp: 'and',
+          },
+        ]),
+        row,
+      ),
+    ).toBe(false);
+  });
+
+  it('evaluates an or rule as true when a decidable condition is true', () => {
+    expect(
+      ruleAppliesToRaw(
+        rule(
+          [
+            { op: 'is', field: 'account', value: 'a-2' },
+            {
+              op: 'is',
+              field: 'imported_payee',
+              value: 'Demo Coffee Shop Downtown',
+            },
+          ],
+          'or',
+        ),
+        row,
+      ),
+    ).toBe(true);
+    // An undecidable condition cannot be the branch that fires.
+    expect(
+      ruleAppliesToRaw(
+        rule(
+          [
+            { op: 'is', field: 'category', value: 'c-coffee', type: 'id' },
+            { op: 'is', field: 'imported_payee', value: 'Another Vendor' },
+          ],
+          'or',
+        ),
+        row,
+      ),
+    ).toBe(false);
+    // An undecidable condition does NOT make an otherwise-true or fail.
+    expect(
+      ruleAppliesToRaw(
+        rule(
+          [
+            { op: 'is', field: 'category', value: 'c-coffee', type: 'id' },
+            {
+              op: 'is',
+              field: 'imported_payee',
+              value: 'Demo Coffee Shop Downtown',
+            },
+          ],
+          'or',
+        ),
+        row,
+      ),
+    ).toBe(true);
   });
 });
