@@ -36,7 +36,6 @@ import { View } from '@actual-app/components/view';
 import { send } from '@actual-app/core/platform/client/connection';
 import {
   effectiveAmountCents,
-  effectiveTransferAccountId,
   gateRow,
   isSplitRow,
   normalizePayeeName,
@@ -99,7 +98,10 @@ import { RowEditor } from './RowEditor';
 import { describeRule } from './rule-descriptions';
 import {
   editChangesRuledField,
+  effectiveReviewTransferAccountId,
+  isRuledTransfer,
   RULED_FIELD_FOR_MODE,
+  ruledTransferAccountId,
   visibleEffectFor,
   visibleEffectsFor,
 } from './rule-effects';
@@ -125,7 +127,7 @@ import {
 import { SplitPane } from './SplitPane';
 import { StatusChip } from './StatusChip';
 import { TransferPane } from './TransferPane';
-import { OFX_IDENTITY_MAP_PREF } from './types';
+import { OFX_IDENTITY_MAP_PREF, toPayeeRefs } from './types';
 import { useCustomSyncedPref } from './use-custom-synced-pref';
 import { useImportReview } from './use-import-review';
 import type { CreateRuleOutcome } from './use-import-review';
@@ -800,6 +802,16 @@ export function ImportPage({
     );
   };
 
+  // The budget payees in the shape the rule helpers need, and the two
+  // views of a row's transfer that follow from them. The core row does
+  // not carry rule effects, so both the gate and the transfer checks have
+  // to be told which rows are transfers a rule made. The compiler memoizes
+  // these; no manual wrappers are needed.
+  const payeeRefs = toPayeeRefs(review.payees);
+  const ruledTransferCheck = isRuledTransfer(review.ruleEffects, payeeRefs);
+  const transferAccountFor = (row: PreviewRow) =>
+    effectiveReviewTransferAccountId(row, review.ruleEffects, payeeRefs);
+
   // The payee names, for the same reason as the category names: a rule
   // that sets the payee sets an ID, and the cell shows the NAME.
   const payeeNames = useMemo(
@@ -875,10 +887,22 @@ export function ImportPage({
     // cell says nothing — the user's old payee would be a lie, because
     // it is not what lands.
     if (effect) {
+      // A rule that named a hidden transfer payee makes this row a
+      // transfer. Its payee's NAME is empty, so the cell says the target
+      // ACCOUNT instead — the way Actual's own transactions table does —
+      // while keeping the ruled styling: the rule, not the user, chose
+      // it.
+      const transferAccountId = ruledTransferAccountId(
+        review.ruleEffects,
+        row,
+        payeeRefs,
+      );
       const name =
-        effect.value === null
-          ? undefined
-          : payeeNames.get(String(effect.value));
+        transferAccountId !== undefined
+          ? (accountNames.get(transferAccountId) ?? t('Transfer'))
+          : effect.value === null
+            ? undefined
+            : payeeNames.get(String(effect.value));
       return {
         // A rule that set a payee the budget does not have — it was
         // deleted, or the list is stale — falls back to the raw id.
@@ -900,9 +924,10 @@ export function ImportPage({
     // account, not the vendor the bank file named.
     //
     // A transfer the user has TAKEN AWAY is not a transfer any more, and
-    // `effectiveTransferAccountId` says so — the row falls through to the
-    // file's string below, which is right: there is no payee behind it.
-    const transferAccountId = effectiveTransferAccountId(row);
+    // `effectiveReviewTransferAccountId` says so — the row falls through
+    // to the file's string below, which is right: there is no payee
+    // behind it.
+    const transferAccountId = transferAccountFor(row);
     if (!chosen && transferAccountId !== undefined) {
       return {
         label: accountNames.get(transferAccountId) ?? t('Transfer'),
@@ -1021,7 +1046,7 @@ export function ImportPage({
     // A transfer's category is the transfer pseudo-category, not a
     // budget category, so it says "Transfer" the way Actual's own
     // transactions table does.
-    if (effectiveTransferAccountId(row) !== undefined) {
+    if (transferAccountFor(row) !== undefined) {
       return {
         label: t('Transfer'),
         muted: true,
@@ -1381,19 +1406,15 @@ export function ImportPage({
    * place — `visibleEffectsFor` — so the cells and the pane cannot drift
    * apart.
    */
-  const effectsForRow = useCallback(
-    (row: PreviewRow): RuleEffect[] =>
-      visibleEffectsFor(review.ruleEffects, row),
-    [review.ruleEffects],
-  );
+  const effectsForRow = (row: PreviewRow): RuleEffect[] =>
+    visibleEffectsFor(review.ruleEffects, row);
 
   /**
    * The rules that control a field of the FOCUSED row.
    */
-  const focusedEffects = useMemo<readonly RuleEffect[]>(
-    () => (focused ? effectsForRow(focused) : []),
-    [effectsForRow, focused],
-  );
+  const focusedEffects: readonly RuleEffect[] = focused
+    ? effectsForRow(focused)
+    : [];
 
   // One line per field a rule controls. Shared by the two and the "more"
   // halves of the Rules zone so both render the same sentence.
@@ -1426,14 +1447,14 @@ export function ImportPage({
    * `undefined` when no rule controls it, and when there is no editor
    * open at all.
    */
-  const focusedLockedEffect = useMemo<RuleEffect | undefined>(() => {
-    if (!focused || pane?.kind !== 'editor') return undefined;
-    return visibleEffectFor(
-      review.ruleEffects,
-      focused,
-      RULED_FIELD_FOR_MODE[pane.field],
-    );
-  }, [focused, pane, review.ruleEffects]);
+  const focusedLockedEffect: RuleEffect | undefined =
+    focused && pane?.kind === 'editor'
+      ? visibleEffectFor(
+          review.ruleEffects,
+          focused,
+          RULED_FIELD_FOR_MODE[pane.field],
+        )
+      : undefined;
 
   /**
    * The id of the payee the user's edit names.
@@ -1465,13 +1486,13 @@ export function ImportPage({
    * new rule, because the rule is already there — Shift+E opens it in
    * the rule picker.
    */
-  const focusedRuledFields = useMemo(() => {
+  const focusedRuledFields = (() => {
     const fields = new Set<RuledField>();
     for (const effect of focusedEffects) {
       fields.add(effect.field);
     }
     return fields;
-  }, [focusedEffects]);
+  })();
 
   /**
    * The chain's next field, and the plan it belongs to.
@@ -1483,14 +1504,26 @@ export function ImportPage({
    * `undefined` means the chain is over: the field the user is on is the
    * last one.
    */
-  const advanceChain = useCallback(
-    (current: EditorMode, row: PreviewRow) => {
-      const chain = initialChainContext(row, focusedRuledFields, hasAmountFlag);
-      const next = nextChainField(current, chain, row, focusedRuledFields);
-      return next ? { field: next, chain } : undefined;
-    },
-    [focusedRuledFields, hasAmountFlag],
-  );
+  const advanceChain = (current: EditorMode, row: PreviewRow) => {
+    // The chain must see transfers a rule made, not just the transfer
+    // edits the row carries: a ruled transfer has no category of its
+    // own, so the chain skips the category stop.
+    const transferOpts = { transferAccountId: transferAccountFor(row) };
+    const chain = initialChainContext(
+      row,
+      focusedRuledFields,
+      hasAmountFlag,
+      transferOpts,
+    );
+    const next = nextChainField(
+      current,
+      chain,
+      row,
+      focusedRuledFields,
+      transferOpts,
+    );
+    return next ? { field: next, chain } : undefined;
+  };
 
   /**
    * The rules that control a field of the focused row, by id.
@@ -1498,10 +1531,9 @@ export function ImportPage({
    * Two rules can control two fields of the same row, and each of them
    * has to be openable in its own right.
    */
-  const focusedRuleIds = useMemo(
-    () => [...new Set(focusedEffects.map(effect => effect.ruleId))],
-    [focusedEffects],
-  );
+  const focusedRuleIds = [
+    ...new Set(focusedEffects.map(effect => effect.ruleId)),
+  ];
 
   /**
    * The amount a rule controls on the focused row, if one does.
@@ -1509,11 +1541,11 @@ export function ImportPage({
    * The split pane's legs have to add up to the amount the row will
    * hold, and a rule's amount is that amount.
    */
-  const focusedRuledAmount = useMemo(() => {
+  const focusedRuledAmount = (() => {
     if (!focused) return undefined;
     const effect = visibleEffectFor(review.ruleEffects, focused, 'amount');
     return typeof effect?.value === 'number' ? effect.value : undefined;
-  }, [focused, review.ruleEffects]);
+  })();
 
   /**
    * The name of a field, in the user's words.
@@ -1549,13 +1581,9 @@ export function ImportPage({
   // A rule is offered only when it can be written truthfully: the
   // vendor rule needs a vendor string and a payee, and the category
   // rule needs a payee BY ID — that is what its condition matches on.
-  const focusedRules = useMemo(
-    () =>
-      focused
-        ? rulesForRow(focused, review.payees, review.categories)
-        : undefined,
-    [focused, review.categories, review.payees],
-  );
+  const focusedRules = focused
+    ? rulesForRow(focused, review.payees, review.categories)
+    : undefined;
 
   /**
    * What the rule picker offers.
@@ -1839,7 +1867,10 @@ export function ImportPage({
   // What the gate does to the focused row at the CURRENT trust level. The
   // detail says this in words; the header says it as a control.
   const currentGate = focused
-    ? gateRow(focused, review.trustLevel, { livePayeeNames })
+    ? gateRow(focused, review.trustLevel, {
+        livePayeeNames,
+        isRuledTransfer: ruledTransferCheck,
+      })
     : undefined;
 
   // The verdict wears the TEXT token for its outcome — a coloured word,
@@ -2096,14 +2127,16 @@ export function ImportPage({
       case 'edit-split': {
         // A row is EITHER a transfer OR a split, never both.
         //
-        // The check uses `effectiveTransferAccountId`, NOT
+        // The check uses `effectiveReviewTransferAccountId`, NOT
         // `edits.transferAccountId`, because the resolver's account-name
         // auto-detect sets `matchedTransferAccountId` without the user
         // confirming it: a row whose vendor string happens to equal a
         // budget account name would otherwise become a split here, and
-        // then fail the apply step's transfer/split check.
+        // then fail the apply step's transfer/split check. It also sees a
+        // transfer a RULE made by naming a hidden transfer payee, which
+        // the row itself does not carry.
         if (!focused) break;
-        if (effectiveTransferAccountId(focused) !== undefined) {
+        if (transferAccountFor(focused) !== undefined) {
           setNotice(t('This row is a transfer, so it cannot be split'));
           break;
         }
@@ -2155,6 +2188,7 @@ export function ImportPage({
           focused,
           focusedRuledFields,
           hasAmountFlag,
+          { transferAccountId: transferAccountFor(focused) },
         );
         const first = chain.remaining[0];
         if (!first) {
@@ -3516,7 +3550,10 @@ export function ImportPage({
                           >
                             {trustLevelLabel(t, level)}:{' '}
                             {gateLabel(
-                              gateRow(focused, level, { livePayeeNames }),
+                              gateRow(focused, level, {
+                                livePayeeNames,
+                                isRuledTransfer: ruledTransferCheck,
+                              }),
                             )}
                           </Text>
                         ))}
@@ -3943,7 +3980,7 @@ export function ImportPage({
                   // changes in a way they may not have meant.
                   if (
                     focused &&
-                    effectiveTransferAccountId(focused) !== undefined &&
+                    transferAccountFor(focused) !== undefined &&
                     edits.payeeCanonical !== undefined
                   ) {
                     setNotice(
