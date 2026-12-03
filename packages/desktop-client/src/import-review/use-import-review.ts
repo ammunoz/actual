@@ -2297,13 +2297,17 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
    */
   const createRule = useCallback(
     (rule: ReviewRule): Promise<CreateRuleOutcome> => {
-      const { method, rule: toWrite } = ruleToWrite(rulesRef.current, rule);
+      const { method, rule: toWrite } = ruleToWrite(
+        rulesRef.current,
+        rule,
+        payees,
+      );
       // A write that changes nothing still takes a step in the undo
       // history and still syncs, so there is no write at all.
       if (method === 'none') return Promise.resolve('unchanged');
       return writeRule(method, toWrite);
     },
-    [writeRule],
+    [writeRule, payees],
   );
 
   /**

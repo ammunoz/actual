@@ -15,13 +15,18 @@ import type { RuleEntity } from '@actual-app/core/types/models/rule';
 
 import {
   alreadySets,
+  coexistingPayeeRuleOutcome,
   coveredByPattern,
   existingRuleCovers,
+  isTransferRule,
   newRuleSeed,
+  payeeRulesCoveringVendor,
+  payeeRuleWinsOverTransfer,
   payeeToCategoryRule,
+  rankScore,
   rowPayeeTarget,
   rulesForRow,
-  ruleToWrite,
+  ruleToWrite as ruleToWriteImpl,
   sameConditions,
   transferRule,
   vendorToPayeeRule,
@@ -41,9 +46,24 @@ const PAYEES: readonly ReviewPayee[] = [
   { id: 'p-other', name: 'Demo Other Payee' },
 ];
 
+const TRANSFER_PAYEES: readonly ReviewPayee[] = [
+  ...PAYEES,
+  { id: 'p-transfer-checking', name: '', transferAcct: 'a-checking' },
+  { id: 'p-transfer-savings', name: '', transferAcct: 'a-savings' },
+];
+
 const CATEGORIES: readonly ReviewCategory[] = [
   { id: 'c-coffee', name: 'Coffee Shops', groupName: 'Dining' },
 ];
+
+/** Most rules here set ordinary payees; transfer cases pass their own. */
+function ruleToWrite(
+  rules: readonly RuleEntity[],
+  rule: Parameters<typeof ruleToWriteImpl>[1],
+  payees: readonly ReviewPayee[] = PAYEES,
+) {
+  return ruleToWriteImpl(rules, rule, payees);
+}
 
 /** The review's state, with one row, as the resolver and the preview build it. */
 function mkState(overrides: Record<string, unknown> = {}): ImportPreviewState {
@@ -444,11 +464,6 @@ describe('the payee a row would be imported with', () => {
 });
 
 describe('the transfer rule', () => {
-  const TRANSFER_PAYEES: readonly ReviewPayee[] = [
-    ...PAYEES,
-    { id: 'p-transfer-savings', name: '', transferAcct: 'a-savings' },
-  ];
-
   function transferRow(): PreviewRow {
     return mkRow({ transferAccountId: 'a-savings' });
   }
@@ -656,7 +671,7 @@ describe('widening an existing rule', () => {
     expect(coveredByPattern([alreadyWide], proposed, pattern)).toEqual([]);
   });
 
-  it('keeps the id, stage, other conditions and actions when widening', () => {
+  it('keeps the id, other conditions and actions when widening, but forces a transfer rule to pre', () => {
     const transferPattern: VendorPattern = {
       op: 'contains',
       value: 'TRANSFER TO SAV',
@@ -680,8 +695,12 @@ describe('widening an existing rule', () => {
       ],
     };
 
-    expect(widenRule(transfer, transferPattern)).toEqual({
+    expect(widenRule(transfer, transferPattern, TRANSFER_PAYEES)).toEqual({
       ...transfer,
+      // A transfer rule must always be `pre`: every stage runs during
+      // import and the last rule to act wins, so a later-stage transfer
+      // could be overridden by a rule the review never saw.
+      stage: 'pre',
       conditions: [
         { op: 'is', field: 'account', value: 'a-1', type: 'id' },
         {
@@ -696,7 +715,7 @@ describe('widening an existing rule', () => {
 
   it('does not change the original rule', () => {
     const original = existing();
-    widenRule(original, pattern);
+    widenRule(original, pattern, PAYEES);
     expect(original.conditions[0]).toEqual({
       op: 'is',
       field: 'imported_payee',
@@ -779,5 +798,258 @@ describe('whether a rule already covers the row', () => {
 
   it('is false when there is no such rule', () => {
     expect(existingRuleCovers([], offered)).toBe(false);
+  });
+});
+
+describe('the rule-aware target of rulesForRow', () => {
+  it('uses the caller-supplied rule target, not the core auto-detect', () => {
+    // The row's edits say "a-savings", but a rule set the transfer to
+    // "a-checking". The offer must describe what will actually land.
+    const row = mkRow({ transferAccountId: 'a-savings' });
+    const offered = rulesForRow(row, TRANSFER_PAYEES, CATEGORIES, {
+      transferAccountId: 'a-checking',
+    });
+
+    expect(offered.toTransfer?.actions).toEqual([
+      { op: 'set', field: 'payee', value: 'p-transfer-checking', type: 'id' },
+    ]);
+  });
+
+  it('offers no transfer rule for a row a rule already made a transfer', () => {
+    const row = mkRow({ transferAccountId: 'a-savings' });
+    const offered = rulesForRow(row, TRANSFER_PAYEES, CATEGORIES, {
+      transferAccountId: 'a-checking',
+      isRuledTransfer: true,
+    });
+
+    expect(offered.toTransfer).toBeUndefined();
+    // The payee is already owned by the rule too, so no vendor rule
+    // contradicts it.
+    expect(offered.vendorToPayee).toBeUndefined();
+  });
+});
+
+describe('forcing transfer rules to the pre stage', () => {
+  function transferEntity(stage: 'pre' | 'post' | null): RuleEntity {
+    return {
+      id: 'rule-transfer',
+      stage,
+      conditionsOp: 'and',
+      conditions: [
+        { op: 'is', field: 'account', value: 'a-1', type: 'id' },
+        {
+          op: 'is',
+          field: 'imported_payee',
+          value: 'Demo Coffee Shop Downtown',
+        },
+      ],
+      actions: [{ op: 'set', field: 'payee', value: 'p-transfer-savings' }],
+    };
+  }
+
+  it('recognises a transfer by the payee it sets, not just its shape', () => {
+    expect(isTransferRule(transferEntity('post'), TRANSFER_PAYEES)).toBe(true);
+    expect(
+      isTransferRule(
+        vendorToPayeeRule(isPattern('X'), { kind: 'id', id: 'p' }),
+        PAYEES,
+      ),
+    ).toBe(false);
+  });
+
+  it('leaves a hand-authored scoped ordinary-payee rule at its own stage', () => {
+    // Same two conditions and a payee action, but the payee is an
+    // ORDINARY payee. That is a rule about a vendor, not a transfer, so
+    // its author's stage must be respected.
+    const scoped = {
+      ...transferEntity('post'),
+      actions: [{ op: 'set' as const, field: 'payee', value: 'p-coffee' }],
+    };
+    expect(isTransferRule(scoped, TRANSFER_PAYEES)).toBe(false);
+    expect(
+      widenRule(
+        scoped,
+        { op: 'contains', value: 'Demo Coffee' },
+        TRANSFER_PAYEES,
+      ).stage,
+    ).toBe('post');
+    const { id: _id, ...proposed } = scoped;
+    expect(ruleToWrite([scoped], proposed, TRANSFER_PAYEES).rule).toEqual(
+      scoped,
+    );
+  });
+
+  it('pulls a post-stage transfer rule back to pre when amending it', () => {
+    const existing = transferEntity('post');
+    const proposed = {
+      ...transferRule(
+        mkRow({ transferAccountId: 'a-savings' }),
+        'p-transfer-savings',
+        isPattern('Demo Coffee Shop Downtown'),
+      ),
+      actions: [
+        { op: 'set' as const, field: 'payee', value: 'p-transfer-checking' },
+      ],
+    };
+
+    const { method, rule } = ruleToWrite([existing], proposed, TRANSFER_PAYEES);
+    expect(method).toBe('rule-update');
+    expect(rule.stage).toBe('pre');
+  });
+});
+
+describe('the warning about coexisting payee rules', () => {
+  it('finds every vendor payee rule, whatever its action value', () => {
+    const exact: RuleEntity = {
+      id: 'rule-exact',
+      stage: 'pre',
+      conditionsOp: 'and',
+      conditions: [
+        { op: 'is', field: 'imported_payee', value: 'demo coffee shop' },
+      ],
+      actions: [{ op: 'set', field: 'payee', value: 'p-other' }],
+    };
+    const broad: RuleEntity = {
+      id: 'rule-broad',
+      stage: 'pre',
+      conditionsOp: 'and',
+      conditions: [
+        { op: 'contains', field: 'imported_payee', value: 'Coffee' },
+      ],
+      actions: [{ op: 'set', field: 'payee_name', value: 'A New Payee' }],
+    };
+
+    // An exact `is` must equal the raw vendor; a substring matches.
+    expect(
+      payeeRulesCoveringVendor([exact], 'Demo Coffee Shop Downtown'),
+    ).toEqual([]);
+    expect(payeeRulesCoveringVendor([exact], 'Demo Coffee Shop')).toEqual([
+      exact,
+    ]);
+    expect(
+      payeeRulesCoveringVendor([exact, broad], 'DEMO COFFEE SHOP DOWNTOWN'),
+    ).toEqual([broad]);
+    expect(
+      payeeRulesCoveringVendor([exact, broad], 'Demo Coffee Shop'),
+    ).toEqual([exact, broad]);
+  });
+
+  it('ignores a rule with no payee action', () => {
+    const rule: RuleEntity = {
+      id: 'rule-category',
+      stage: 'pre',
+      conditionsOp: 'and',
+      conditions: [
+        { op: 'is', field: 'imported_payee', value: 'Demo Coffee Shop' },
+      ],
+      actions: [{ op: 'set', field: 'category', value: 'c-coffee' }],
+    };
+
+    expect(payeeRulesCoveringVendor([rule], 'Demo Coffee Shop')).toEqual([]);
+  });
+
+  // Pin the mirrored weights from loot-core's `computeScore`. A later
+  // review must not silently change the warning when upstream changes
+  // its ranking.
+  it('pins the mirrored rank scores', () => {
+    const conditions = (ops: string[]) => ({
+      conditions: ops.map(op => ({ op })),
+    });
+    expect(rankScore(conditions(['is', 'is']))).toBe(40); // 10+10, doubled
+    expect(rankScore(conditions(['is', 'contains']))).toBe(10); // 10+0
+    expect(rankScore(conditions(['contains']))).toBe(0);
+    expect(rankScore(conditions(['oneOf']))).toBe(18); // 9, doubled
+  });
+
+  const transfer = transferRule(
+    mkRow({ transferAccountId: 'a-savings' }),
+    'p-transfer-savings',
+    isPattern('Demo Coffee Shop Downtown'),
+  );
+
+  function payeeRule(
+    stage: RuleEntity['stage'],
+    op: 'is' | 'contains' | 'oneOf' = 'is',
+  ): RuleEntity {
+    return {
+      id: 'rule-payee',
+      stage,
+      conditionsOp: 'and',
+      conditions: [{ op, field: 'imported_payee', value: 'Demo Coffee' }],
+      actions: [{ op: 'set', field: 'payee', value: 'p-coffee' }],
+    };
+  }
+
+  it('says the transfer wins when it ranks later within the same stage', () => {
+    // Transfer: account `is` + imported_payee `is` → score (10+10)*2 = 40.
+    // The one-condition vendor rule scores 20, so the transfer acts last.
+    expect(payeeRuleWinsOverTransfer(payeeRule('pre', 'is'), transfer)).toBe(
+      'transfer',
+    );
+  });
+
+  it('says the payee rule wins when its `is` outranks a contains transfer', () => {
+    // A `contains` transfer scores 10, below the vendor rule's 20.
+    const containsTransfer = {
+      ...transfer,
+      conditions: [
+        transfer.conditions[0],
+        { ...transfer.conditions[1], op: 'contains' as const },
+      ],
+    };
+    expect(
+      payeeRuleWinsOverTransfer(payeeRule('pre', 'is'), containsTransfer),
+    ).toBe('payee');
+  });
+
+  it('says a later stage wins regardless of score', () => {
+    expect(
+      payeeRuleWinsOverTransfer(payeeRule('post', 'contains'), transfer),
+    ).toBe('payee');
+    expect(payeeRuleWinsOverTransfer(payeeRule(null, 'is'), transfer)).toBe(
+      'payee',
+    );
+  });
+
+  it('is undecided on an equal stage and score, since the offered rule has no id', () => {
+    // Upstream breaks a tie by rule id. The transfer has not been created
+    // yet, so there is no id to compare — the warning must not claim a
+    // winner it cannot know.
+    // One `is` condition scores 20 — the same as the payee rule.
+    const oneConditionTransfer = {
+      ...transfer,
+      conditions: [transfer.conditions[1]],
+    };
+    expect(
+      payeeRuleWinsOverTransfer(payeeRule('pre', 'is'), oneConditionTransfer),
+    ).toBe('undecided');
+  });
+
+  it('takes the latest-running rule when several payee rules match', () => {
+    const early = payeeRule('pre', 'contains'); // score 0
+    const late = payeeRule('post', 'contains'); // later stage, wins
+    expect(coexistingPayeeRuleOutcome([early, late], transfer)).toBe('payee');
+    expect(coexistingPayeeRuleOutcome([late, early], transfer)).toBe('payee');
+    // Both lose to the transfer's score 40.
+    expect(
+      coexistingPayeeRuleOutcome(
+        [payeeRule('pre', 'is'), payeeRule('pre', 'contains')],
+        transfer,
+      ),
+    ).toBe('transfer');
+  });
+
+  it('stays undecided when the best matching payee rule ties', () => {
+    const tied = payeeRule('pre'); // score 20
+    const transferWithOneCondition = {
+      ...transfer,
+      conditions: [transfer.conditions[1]], // score 20
+    };
+    expect(
+      coexistingPayeeRuleOutcome(
+        [payeeRule('pre', 'contains'), tied],
+        transferWithOneCondition,
+      ),
+    ).toBe('undecided');
   });
 });

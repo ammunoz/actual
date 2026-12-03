@@ -256,6 +256,45 @@ describe('the split pane', () => {
     expect(screen.queryByTestId('import-review-split-problem')).toBeNull();
   });
 
+  it('refuses a split the rule made a transfer, and says a rule did it', async () => {
+    const onCommit = vi.fn<(edits: PreviewEdits) => void>();
+    render(
+      <SplitPane
+        row={mkRow()}
+        categories={CATEGORIES}
+        transferAccountId="a-savings"
+        transferSetByRule
+        onCommit={onCommit}
+      />,
+    );
+
+    await userEvent.click(screen.getByTestId('import-review-split-save'));
+
+    expect(onCommit).not.toHaveBeenCalled();
+    expect(screen.getByTestId('import-review-split-problem')).toHaveTextContent(
+      'A rule makes this row a transfer, so it cannot be split',
+    );
+  });
+
+  it('refuses a split for a transfer the user set', async () => {
+    const onCommit = vi.fn<(edits: PreviewEdits) => void>();
+    render(
+      <SplitPane
+        row={mkRow()}
+        categories={CATEGORIES}
+        transferAccountId="a-savings"
+        onCommit={onCommit}
+      />,
+    );
+
+    await userEvent.click(screen.getByTestId('import-review-split-save'));
+
+    expect(onCommit).not.toHaveBeenCalled();
+    expect(screen.getByTestId('import-review-split-problem')).toHaveTextContent(
+      'A row cannot be both a transfer and a split',
+    );
+  });
+
   it('advances the named leg when only one of two is fixed', async () => {
     render(
       <SplitPane
