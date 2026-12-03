@@ -71,6 +71,7 @@ import { useDispatch, useSelector, useStore } from '#redux';
 import { BankIcon } from './BankIcon';
 import { initialChainContext, nextChainField } from './chain-mode';
 import type { ChainContext } from './chain-mode';
+import { cursorAnnouncement } from './cursor-announcement';
 import { DetailField } from './DetailField';
 import { EDITOR_FOR_ACTION } from './editor-mode';
 import type { EditorMode } from './editor-mode';
@@ -115,6 +116,7 @@ import {
   existingRuleCovers,
   newRuleSeed,
   payeeRulesCoveringVendor,
+  ruleAppliesToRaw,
   rulesForRow,
   vendorPatternOf,
   widenRule,
@@ -130,6 +132,7 @@ import { SplitPane } from './SplitPane';
 import { StatusChip } from './StatusChip';
 import { TransferPane } from './TransferPane';
 import { OFX_IDENTITY_MAP_PREF, toPayeeRefs } from './types';
+import { useCursorAnnouncement } from './use-cursor-announcement';
 import { useCustomSyncedPref } from './use-custom-synced-pref';
 import { useImportReview } from './use-import-review';
 import type { CreateRuleOutcome } from './use-import-review';
@@ -1366,6 +1369,62 @@ export function ImportPage({
       ? clearedByRule
       : format(focusedAmount.cents, 'financial')
     : undefined;
+
+  /**
+   * A rule would apply to the FOCUSED row, but the row is already in the
+   * budget.
+   *
+   * `ruleEffectsFor` deliberately skips matched keys: the import's update
+   * path keeps the EXISTING value (`existing.category || trans.category`),
+   * so a rule cannot change a row that is already there. A person who just
+   * made "always transfer this vendor" sees nothing happen on a row they
+   * re-imported, and has no way to tell whether the rule was lost. The
+   * detail section says so, and points at the keys that DO work on such a
+   * row (`t` for a transfer, or a field edit).
+   *
+   * The rule is tested against the RAW row — the file's vendor string and
+   * the account — because those are the only fields a rule can match that
+   * are available before the engine runs. Transfer rules are included:
+   * their `account` condition is checked against the row's account.
+   */
+  const focusedMatchedRuleApplies = Boolean(
+    focused &&
+    review.isAlreadyImported(rowKey(focused)) &&
+    review.rules.some(rule => ruleAppliesToRaw(rule, focused)),
+  );
+
+  /**
+   * The live-region text for the row the visual cursor is on.
+   *
+   * The text is built from the LATEST render, but the hook changes it only
+   * when the cursor moves or the rows first arrive — an edit to the current
+   * row must not make the screen reader say the same row again. A held key
+   * is settled before the announcement is made.
+   */
+  const cursorAnnouncementText = useCursorAnnouncement(
+    review.focusedIndex,
+    rows.length > 0,
+    () => {
+      const row = rows[review.focusedIndex];
+      if (!row) return '';
+      const evaluation = review.evaluations.get(rowKey(row));
+      const badge = evaluation ? gateBadge(row, evaluation) : null;
+      const amount = amountCell(row);
+      return cursorAnnouncement(
+        {
+          index: review.focusedIndex + 1,
+          total: rows.length,
+          payee: payeeCell(row).label,
+          amount: amount.cleared
+            ? clearedByRule
+            : format(amount.cents, 'financial'),
+          status: badge?.label ?? gateLabel(evaluation?.gate ?? 'allow'),
+        },
+        t,
+      );
+    },
+  );
+
   const focusedAmountColor = focusedAmount?.cleared
     ? undefined
     : focusedAmount
@@ -3115,6 +3174,11 @@ export function ImportPage({
                     }}
                     role="row"
                     key={row.previewKey ?? row.importedId ?? String(index)}
+                    // A table row is not a selectable gridcell, so
+                    // `aria-selected` is not valid here. `aria-current`
+                    // marks the one row the cursor is on — the same row
+                    // the detail section describes.
+                    aria-current={isFocused ? 'true' : undefined}
                     data-testid="import-review-row"
                     data-focused={isFocused ? 'true' : 'false'}
                     data-decision={row.decision}
@@ -3324,6 +3388,20 @@ export function ImportPage({
                 );
               })}
             </View>
+            {/* The grid's focus ring says where the cursor is to a sighted
+                person. This says it to a screen reader: `role="status"`
+                with `aria-live="polite"` announces the row the cursor
+                moved to, without interrupting the user. It is visually
+                hidden with the app's own style, and its text changes ONLY
+                when the cursor moves or rows first arrive. */}
+            <Text
+              role="status"
+              aria-live="polite"
+              data-testid="import-review-cursor-announcement"
+              style={styles.visuallyHidden}
+            >
+              {cursorAnnouncementText}
+            </Text>
           </View>
 
           {focused ? (
@@ -3445,6 +3523,18 @@ export function ImportPage({
                         style={{ color: theme.tableHeaderText }}
                       >
                         <Trans>This transaction is already in the budget</Trans>
+                      </Text>
+                    ) : null}
+                    {focusedMatchedRuleApplies ? (
+                      <Text
+                        data-testid="import-review-rule-matched-already-imported"
+                        style={{ color: theme.tableHeaderText }}
+                      >
+                        <Trans>
+                          A rule would apply to this transaction, but rules
+                          don&apos;t change transactions already in your budget.
+                          Press t to make it a transfer, or edit the fields.
+                        </Trans>
                       </Text>
                     ) : null}
                   </View>

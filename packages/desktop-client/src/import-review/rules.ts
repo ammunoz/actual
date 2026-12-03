@@ -625,6 +625,115 @@ export function payeeRulesCoveringVendor(
 }
 
 /**
+ * The raw facts a rule can be tested against, without the rule engine.
+ *
+ * A row of the review carries the file's vendor string and the account it
+ * goes into. Those are the two fields a rule can match here: the vendor the
+ * file supplied (`imported_payee`) and the account the row is imported into
+ * (`account`). A rule that matches on something else cannot be answered from
+ * the raw row, so it is not covered by this helper.
+ */
+export type RawRuleRow = {
+  /** The file's raw vendor string, as the engine sees `imported_payee`. */
+  payeeRaw?: string | undefined;
+  /** The account the row is imported into. */
+  accountId: string;
+};
+
+/**
+ * Whether ONE condition can be decided from the raw row, and if so whether
+ * it is true.
+ *
+ * `undefined` means "cannot decide" — a field other than the vendor or the
+ * account, an operator we do not interpret, or a nested condition group.
+ * A rule with such a condition can never be reported as an `and` match:
+ * an amount or payee condition could exclude the row even when the vendor
+ * matches, and claiming otherwise would be a lie. In an `or` rule the
+ * undecidable condition simply cannot contribute a `true`.
+ */
+function rawConditionTruth(
+  condition: NewRuleEntity['conditions'][number],
+  row: RawRuleRow,
+): boolean | undefined {
+  // A nested group is a rule in its own right. Deciding it would mean
+  // recursing with its own `conditionsOp`, which the hint does not do.
+  if (condition.conditionsOp) return undefined;
+
+  if (condition.field === 'imported_payee') {
+    if (typeof condition.value !== 'string') return undefined;
+    const value = condition.value.toLowerCase();
+    const raw = (row.payeeRaw ?? '').toLowerCase();
+    switch (condition.op) {
+      case 'is':
+        return value === raw;
+      case 'contains':
+        return raw.includes(value);
+      default:
+        return undefined;
+    }
+  }
+
+  if (condition.field === 'account') {
+    switch (condition.op) {
+      case 'is':
+        return condition.value === row.accountId;
+      case 'oneOf':
+        // Only a plain list of ids is simple enough to decide here.
+        return Array.isArray(condition.value) &&
+          condition.value.every(value => typeof value === 'string')
+          ? condition.value.includes(row.accountId)
+          : undefined;
+      default:
+        return undefined;
+    }
+  }
+
+  return undefined;
+}
+
+/**
+ * Whether an existing rule would apply to a RAW row.
+ *
+ * This is deliberately narrower than the rule engine: only the file's
+ * vendor string (`imported_payee`) and the account can be decided before
+ * the engine runs. Every condition must be one this helper understands —
+ * any other field or operator makes an `and` rule undecidable, so it is NOT
+ * reported as a match (an amount condition, for example, could exclude the
+ * row even when the vendor matches).
+ *
+ * `is`/`contains` compare case-insensitively (the engine lowercases both
+ * sides of a string condition). `matches` is skipped: interpreting a user's
+ * regex would be guessing. `account` supports `is` and a plain `oneOf`.
+ *
+ * `conditionsOp: 'or'` is evaluated as "any condition we can decide is
+ * true": an undecidable condition cannot make the rule match, but it also
+ * cannot make it fail — another branch may still fire.
+ *
+ * The review uses this for an informational hint only: a row already in the
+ * budget takes the import's UPDATE path and rules do not change it. Showing
+ * the hint is not a claim that a field changed — only that the rule's
+ * conditions, as far as they can be read from the file, match this row.
+ */
+export function ruleAppliesToRaw(
+  rule: Pick<NewRuleEntity, 'conditions' | 'conditionsOp'>,
+  row: RawRuleRow,
+): boolean {
+  // A vendor of nothing but spaces is not a vendor — the review's own
+  // rule offers use the same `trim()` test to decide there is no vendor.
+  if ((row.payeeRaw ?? '').trim() === '') return false;
+  if (rule.conditions.length === 0) return false;
+
+  const truths = rule.conditions.map(condition =>
+    rawConditionTruth(condition, row),
+  );
+  if (rule.conditionsOp === 'or') {
+    return truths.some(truth => truth === true);
+  }
+  // `and`: every condition must be decidable AND true.
+  return truths.every(truth => truth === true);
+}
+
+/**
  * The score `rankRules` gives a rule, in the part that decides the order
  * WITHIN a stage.
  *
