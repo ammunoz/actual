@@ -12,6 +12,15 @@
 
 import type { TrustLevel } from './types';
 
+/**
+ * The key that saves a split or transfer from inside either editor.
+ *
+ * A key name is an identifier, not prose: it is the same on every screen
+ * and is shown as a cap, so it lives here as a constant rather than being
+ * wrapped in `Trans` at each use.
+ */
+export const SAVE_KEY = 'Ctrl+Enter';
+
 export type ReviewAction =
   | 'move-next'
   | 'move-prev'

@@ -28,7 +28,8 @@ import { FinancialText } from '#components/FinancialText';
 
 import { parseAmountText } from './editor-mode';
 import { EditorPicker } from './EditorPicker';
-import { shouldIgnoreKeyEvent } from './keymap';
+import { KeyCap } from './KeyCap';
+import { SAVE_KEY, shouldIgnoreKeyEvent } from './keymap';
 import { splitErrorMessage } from './split-error-labels';
 import {
   addBalancedLeg,
@@ -493,11 +494,12 @@ export function SplitPane({
           data-testid="import-review-split-save"
         >
           <Trans>Save split</Trans>
+          <KeyCap>{SAVE_KEY}</KeyCap>
         </Button>
       </View>
 
       <Text style={{ color: theme.pageTextSubdued }}>
-        <Trans>Ctrl+Enter to save · Escape to cancel</Trans>
+        <Trans>Escape to cancel</Trans>
       </Text>
     </View>
   );

@@ -28,6 +28,20 @@ describe('the help overlay', () => {
     expect(screen.getByText('Edit split')).toBeInTheDocument();
   });
 
+  it('lists the keys owned by the editors', () => {
+    // The split and transfer panes own their keys while they are open;
+    // those bindings are not review-scope actions and so are not in the
+    // KEYMAP. They still have to be discoverable, without inventing fake
+    // keymap actions.
+    render(<HelpOverlay />);
+
+    expect(screen.getByText('In the editors')).toBeInTheDocument();
+    expect(
+      screen.getByText('Ctrl+Enter to save a split or transfer'),
+    ).toBeInTheDocument();
+    expect(screen.getByText('Escape to cancel')).toBeInTheDocument();
+  });
+
   it('shows EVERY binding the keymap has', () => {
     // The hint strip says the LIVE set — the keys that drive the list —
     // and the rare ones are in the overlay instead. So the overlay is
