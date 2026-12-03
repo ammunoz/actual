@@ -1,9 +1,15 @@
 import {
+  effectiveTransferAccountId,
   isSplitRow,
   rowKey,
 } from '@actual-app/core/server/transactions/import/review/index';
-import type { PreviewEdits } from '@actual-app/core/server/transactions/import/review/index';
+import type {
+  PreviewEdits,
+  PreviewRow,
+} from '@actual-app/core/server/transactions/import/review/index';
 import type { PreviewTransaction } from '@actual-app/core/types/models/transaction';
+
+import type { ReviewPayeeRef } from './types';
 
 /**
  * What a rule does to a row.
@@ -209,6 +215,76 @@ export function visibleEffectFor(
   if (!effect) return undefined;
   if (field === 'category' && isSplitRow(row.edits)) return undefined;
   return effect;
+}
+
+/**
+ * The budget payee a payee rule effect points at, if it accepts one.
+ *
+ * A rule that sets the payee to a HIDDEN TRANSFER payee makes the row a
+ * transfer, even though the review never sees a `transferAccountId` edit:
+ * `PreviewRow` deliberately does not carry rule effects. Actual keeps one
+ * transfer payee per account, with `transfer_acct` set to that account, so
+ * the account id is recovered from the payee the rule named.
+ *
+ * An ordinary payee — or a payee id the budget no longer has — is not a
+ * transfer: `undefined` either way.
+ *
+ * A transfer to the row's OWN account is not a transfer either. The apply
+ * step would reject it with `TRANSFER-002`, so treating it as one here
+ * would first release the row's payee flags (letting it past the gate) and
+ * then fail the whole apply. Leaving it unrecognised keeps the flags — and
+ * the hold — until the rule is fixed.
+ */
+export function ruledTransferAccountId(
+  effects: RuleEffects,
+  row: PreviewRow,
+  payees: readonly ReviewPayeeRef[],
+): string | undefined {
+  const effect = effects.get(rowKey(row))?.get('payee');
+  if (effect === undefined || typeof effect.value !== 'string') {
+    return undefined;
+  }
+  const transferAcct = payees.find(p => p.id === effect.value)?.transfer_acct;
+  if (!transferAcct || transferAcct === row.accountId) return undefined;
+  return transferAcct;
+}
+
+/**
+ * Pure: whether a rule made this row a transfer.
+ *
+ * The callback form the gate takes: it avoids putting rule effects (or any
+ * other UI state) into the loot-core `PreviewRow`.
+ */
+export function isRuledTransfer(
+  effects: RuleEffects,
+  payees: readonly ReviewPayeeRef[],
+): (row: PreviewRow) => boolean {
+  return row => ruledTransferAccountId(effects, row, payees) !== undefined;
+}
+
+/**
+ * The transfer account id that actually applies to a row in the review.
+ *
+ * A Ruled transfer wins: the rule's payee lands on the insert path over
+ * whatever the payload carries (see `build-payload`), so the row is a
+ * transfer whatever the edits say. Otherwise this is exactly the core
+ * helper: an explicit edit (with `''` meaning "cleared") beats the
+ * resolver's auto-detect.
+ *
+ * Every place that has to decide whether a row is a transfer — the split
+ * guard, the transfer validation, the payload's transfer payee — must use
+ * this helper, or a ruled transfer would fall through as an ordinary payee.
+ */
+export function effectiveReviewTransferAccountId(
+  row: PreviewRow,
+  effects: RuleEffects | undefined,
+  payees: readonly ReviewPayeeRef[],
+): string | undefined {
+  if (effects) {
+    const ruled = ruledTransferAccountId(effects, row, payees);
+    if (ruled !== undefined) return ruled;
+  }
+  return effectiveTransferAccountId(row);
 }
 
 /**

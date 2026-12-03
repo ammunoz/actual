@@ -196,6 +196,47 @@ describe('effectiveFlags', () => {
     effectiveFlags(row, { livePayeeNames: new Set(['demo vendor']) });
     expect(row.flags).toHaveLength(1);
   });
+
+  it('clears unknown-payee when the rule made the row a transfer', () => {
+    // The rule named an existing hidden transfer payee, so the row's payee
+    // is known even though the user never picked one.
+    const row = mkRow({ flags: [flag('unknown-payee')] });
+    expect(effectiveFlags(row, { isRuledTransfer: () => true })).toEqual([]);
+    expect(
+      evaluateRow(row, 'cautious', { isRuledTransfer: () => true }).willImport,
+    ).toBe(true);
+  });
+
+  it('keeps unknown-payee when the rule did not make a transfer', () => {
+    const row = mkRow({ flags: [flag('unknown-payee')] });
+    expect(effectiveFlags(row, { isRuledTransfer: () => false })).toEqual(
+      row.flags,
+    );
+  });
+
+  it('clears fuzzy-payee-match and would-create-payee for a ruled transfer', () => {
+    const row = mkRow({
+      flags: [flag('fuzzy-payee-match'), flag('would-create-payee')],
+    });
+    expect(effectiveFlags(row, { isRuledTransfer: () => true })).toEqual([]);
+  });
+
+  it('keeps the transfer and file flags for a ruled transfer', () => {
+    // The transfer-* flags warn about how the row was DETECTED, which is a
+    // different question from whether its payee is known. A file flag is
+    // a property of the file, not of the payee.
+    const row = mkRow({
+      flags: [
+        flag('unknown-payee'),
+        flag('transfer-detected'),
+        flag('duplicate'),
+      ],
+    });
+    expect(effectiveFlags(row, { isRuledTransfer: () => true })).toEqual([
+      flag('transfer-detected'),
+      flag('duplicate'),
+    ]);
+  });
 });
 
 describe('gateFromFlags', () => {
