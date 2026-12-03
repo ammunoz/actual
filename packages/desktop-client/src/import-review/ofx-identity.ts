@@ -6,10 +6,9 @@
  * lets the review warn when a file is aimed at a different account, and
  * lets the standalone import page suggest the right one.
  *
- * The map lives in a synced preference as a JSON string. This module never
- * reads or writes it: callers pass the raw string in and get a new one back.
- * Keeping the data pure makes the tricky parts — migrated legacy entries,
- * dominance rules and history caps — testable without a budget.
+ * Each identity lives in its own synced preference (see `ofx-identity-prefs`);
+ * this module holds the pure entry normalization, matching and suggestion
+ * rules so they are testable without a budget or a store.
  */
 
 /** How many recent accounts to keep for each identity. */
@@ -42,7 +41,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }
 
-function normalizeEntry(value: unknown): IdentityEntry | undefined {
+export function normalizeEntry(value: unknown): IdentityEntry | undefined {
   if (!isRecord(value)) return undefined;
   const { accountId, updatedAt, hits, lastN } = value;
   if (typeof accountId !== 'string' || accountId.length === 0) return undefined;
@@ -83,35 +82,6 @@ function normalizeEntry(value: unknown): IdentityEntry | undefined {
 }
 
 /**
- * Parse the preference string into a map. Never throws.
- *
- * Older versions stored only `{ accountId, updatedAt }`. Those entries are
- * migrated to a single hit, so they do not immediately become suggestions —
- * a second successful import is needed before an account is trusted enough
- * to prefill the picker.
- */
-export function readIdentityMap(
-  raw: string | undefined,
-): ReadonlyMap<string, IdentityEntry> {
-  if (!raw) return new Map();
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return new Map();
-  }
-  if (!isRecord(parsed) || Array.isArray(parsed)) return new Map();
-
-  const map = new Map<string, IdentityEntry>();
-  for (const [identity, value] of Object.entries(parsed)) {
-    if (identity.length === 0) continue;
-    const entry = normalizeEntry(value);
-    if (entry) map.set(identity, entry);
-  }
-  return map;
-}
-
-/**
  * The one account this file remembers, if it differs from the target.
  *
  * Several identities in one file can point to the same other account; only
@@ -129,40 +99,6 @@ export function findMismatch(
     return { identity, mappedAccountId: entry.accountId };
   }
   return null;
-}
-
-/**
- * Record a successful import of `identities` into `accountId`.
- *
- * Returns the new preference string; the input map is not mutated. An import
- * into a different account than before resets `hits` for the new account so
- * a one-off exception cannot inherit the old account's dominance, while the
- * previous account stays in `lastN` for the "last time" wording.
- */
-export function recordAccounts(
-  map: ReadonlyMap<string, IdentityEntry>,
-  identities: readonly string[],
-  accountId: string,
-  nowIso: string,
-): string {
-  const next = new Map(map);
-  for (const identity of new Set(identities)) {
-    if (identity.length === 0) continue;
-    const existing = next.get(identity);
-    const hits =
-      existing && existing.accountId === accountId ? existing.hits + 1 : 1;
-    const previous = existing?.lastN ?? [];
-    next.set(identity, {
-      accountId,
-      updatedAt: nowIso,
-      hits,
-      lastN: [
-        { accountId, at: nowIso },
-        ...previous.filter(item => item.accountId !== accountId),
-      ].slice(0, OFX_IDENTITY_LAST_N_CAP),
-    });
-  }
-  return JSON.stringify(Object.fromEntries(next));
 }
 
 /**

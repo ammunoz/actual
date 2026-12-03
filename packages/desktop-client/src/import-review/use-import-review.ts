@@ -78,8 +78,13 @@ import {
   buildUpdatePayload,
   duplicateBypassAllowed,
 } from './build-payload';
-import { findMismatch, readIdentityMap, recordAccounts } from './ofx-identity';
-import type { AccountMismatch } from './ofx-identity';
+import { findMismatch } from './ofx-identity';
+import type { AccountMismatch, IdentityEntry } from './ofx-identity';
+import {
+  OFX_IDENTITY_CAP,
+  pruneIdentityMap,
+  recordIdentityEntries,
+} from './ofx-identity-prefs';
 import { isRuledTransfer, ruleEffectsFor } from './rule-effects';
 import type { ReportedRow, RuleEffects } from './rule-effects';
 import { ruleToWrite, sameActions, sameConditions } from './rules';
@@ -100,8 +105,8 @@ import {
 } from './split-reconcile';
 import type { SplitTransactionUpdate } from './split-reconcile';
 import { transferErrorMessage } from './transfer-error-labels';
-import { OFX_IDENTITY_MAP_PREF, toPayeeRefs, VENDOR_MAP_PREF } from './types';
-import { useCustomSyncedPref } from './use-custom-synced-pref';
+import { toPayeeRefs, VENDOR_MAP_PREF } from './types';
+import { useCustomSyncedPref, useIdentityMap } from './use-custom-synced-pref';
 import { useImportSession } from './use-import-session';
 
 export type ReviewStatus = 'idle' | 'parsing' | 'reviewing' | 'applying';
@@ -664,6 +669,12 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
   const [trustLevel, setTrustLevelState] = useState<TrustLevel>('cautious');
   const [payees, setPayees] = useState<readonly ReviewPayee[]>([]);
   const [accounts, setAccounts] = useState<readonly ReviewAccount[]>([]);
+  // `accounts` is loaded asynchronously. Until it has loaded, an empty list
+  // means "not fetched yet", NOT "the budget has no accounts" — pruning
+  // against it would delete every remembered identity. A flag (not length)
+  // distinguishes the two cases; a budget that really has zero accounts is
+  // skipped too, since there is no account list to prune against.
+  const accountsLoadedRef = useRef(false);
   const [categories, setCategories] = useState<readonly ReviewCategory[]>([]);
 
   /**
@@ -707,28 +718,25 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
   const ruleWriteRef = useRef(false);
 
   const [vendorMapRaw, setVendorMapRaw] = useCustomSyncedPref(VENDOR_MAP_PREF);
-  const [identityMapRaw, setIdentityMapRaw] = useCustomSyncedPref(
-    OFX_IDENTITY_MAP_PREF,
-  );
-  const identityMapRawRef = useRef(identityMapRaw);
+  const [identityMap, setIdentityMap] = useIdentityMap();
+  const identityMapRef = useRef(identityMap);
   useEffect(() => {
-    identityMapRawRef.current = identityMapRaw;
-  }, [identityMapRaw]);
+    identityMapRef.current = identityMap;
+  }, [identityMap]);
 
   // The standing warning, derived at hook level so it survives every
   // re-resolution of the rows and the vendor-map re-parse.
   const mismatch = useMemo(() => {
-    const map = readIdentityMap(identityMapRaw);
     // A remembered account that no longer exists cannot be a meaningful
     // "you imported this elsewhere" warning; skip it rather than naming a
-    // deleted account.
+    // deleted account. Closed accounts are still present in `accounts`.
     const live = new Map(
-      [...map].filter(([, entry]) =>
+      [...identityMap].filter(([, entry]) =>
         accounts.some(account => account.id === entry.accountId),
       ),
     );
     return findMismatch(live, ofxIdentities, accountId);
-  }, [identityMapRaw, ofxIdentities, accountId, accounts]);
+  }, [identityMap, ofxIdentities, accountId, accounts]);
 
   // Where a review is put aside when the user saves it.
   const { save: saveToStore, clear: clearFromStore } = useImportSession();
@@ -1347,6 +1355,7 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
         // impossible — but the entries would still be held, so they are
         // dropped.
         fuzzyCache.clear();
+        accountsLoadedRef.current = accountList.length > 0;
         setAccounts(accountList);
         setCategories(categoryList);
         rulesRef.current = ruleEntities;
@@ -1466,6 +1475,9 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
     async function load() {
       setStatus('parsing');
       setError(null);
+      // A re-parse must not prune identities against the PREVIOUS parse's
+      // account list: until the fresh load lands, that list is stale.
+      accountsLoadedRef.current = false;
       // A re-parse starts the review over: the decisions and edits from the
       // previous parse belong to rows that no longer exist.
       editedRowKeys.current = new Set();
@@ -1588,6 +1600,7 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
         // The payee list changed: the cache's entries are for a list
         // that is gone.
         fuzzyCache.clear();
+        accountsLoadedRef.current = accountList.length > 0;
         setAccounts(accountList);
         setCategories(categoryList);
         rulesRef.current = ruleEntities;
@@ -1857,14 +1870,43 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
   const writeIdentityMap = useCallback(() => {
     const identities = ofxIdentitiesRef.current;
     if (identities.length === 0) return;
-    const raw = recordAccounts(
-      readIdentityMap(identityMapRawRef.current),
+    const nowIso = new Date().toISOString();
+    const { updates, removed } = recordIdentityEntries(
+      identityMapRef.current,
       identities,
       accountId,
-      new Date().toISOString(),
+      nowIso,
+      OFX_IDENTITY_CAP,
     );
-    setIdentityMapRaw(raw);
-  }, [accountId, setIdentityMapRaw]);
+
+    // Prune against the live account list on every write. Deleted accounts
+    // are the ones absent from the list; closed accounts are still present
+    // and are deliberately kept. Skip the account check until the list has
+    // actually loaded — an unloaded (or genuinely empty) budget must not
+    // have every remembered identity pruned as "deleted".
+    const liveAccountIds = accountsLoadedRef.current
+      ? new Set(accounts.map(account => account.id))
+      : undefined;
+    const next = new Map<string, IdentityEntry>(identityMapRef.current);
+    for (const [identity, entry] of updates) next.set(identity, entry);
+    // Cap evictions from `recordIdentityEntries` are removed explicitly.
+    for (const identity of removed) next.delete(identity);
+    // TTL/deleted-account evictions come back from `pruneIdentityMap` as
+    // `prunedRemoved`; the pruned map contains only the survivors. The diff
+    // between them is applied by `setIdentityMap`, which clears the keys of
+    // every identity we no longer want — so both removal paths end up in
+    // the same write, and no identity that was kept is touched.
+    const { kept: pruned, removed: prunedRemoved } = pruneIdentityMap(
+      next,
+      liveAccountIds,
+      Date.now(),
+    );
+    const final = new Map(pruned);
+    for (const identity of [...removed, ...prunedRemoved]) {
+      final.delete(identity);
+    }
+    setIdentityMap(final);
+  }, [accountId, accounts, setIdentityMap]);
 
   /**
    * Record the state as it is NOW, so the change that follows can be

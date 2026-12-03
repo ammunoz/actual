@@ -9,7 +9,7 @@ import { act, renderHook, waitFor } from '@testing-library/react';
 
 import { addNotification } from '#notifications/notificationsSlice';
 
-import { useCustomSyncedPref } from './use-custom-synced-pref';
+import { useCustomSyncedPref, useIdentityMap } from './use-custom-synced-pref';
 import {
   editsEqual,
   readVendorMap,
@@ -23,6 +23,7 @@ vi.mock('@actual-app/core/platform/client/connection', () => ({
 
 vi.mock('./use-custom-synced-pref', () => ({
   useCustomSyncedPref: vi.fn(),
+  useIdentityMap: vi.fn(),
 }));
 
 vi.mock('./use-import-session', () => ({
@@ -245,6 +246,7 @@ describe('editsEqual', () => {
 describe('useImportReview', () => {
   const sendMock = vi.mocked(send);
   const prefMock = vi.mocked(useCustomSyncedPref);
+  const identityMapMock = vi.mocked(useIdentityMap);
 
   const PAYEES = [
     { id: 'p-1', name: 'Demo Grocery Store', transfer_acct: null },
@@ -281,6 +283,8 @@ describe('useImportReview', () => {
     sendMock.mockReset();
     prefMock.mockReset();
     prefMock.mockReturnValue([undefined, vi.fn()]);
+    identityMapMock.mockReset();
+    identityMapMock.mockReturnValue([new Map(), vi.fn()]);
     sendMock.mockImplementation((async (name: string) => {
       switch (name) {
         case 'payees-get':
@@ -3006,5 +3010,139 @@ describe('useImportReview', () => {
     );
     // The superseded request skipped its network call entirely.
     expect(previews).toHaveLength(1);
+  });
+
+  it('records only the file identities and preserves unrelated ones', async () => {
+    const otherEntry = {
+      accountId: 'a-2',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+      hits: 1,
+      lastN: [{ accountId: 'a-2', at: '2026-01-01T00:00:00.000Z' }],
+    };
+    const setIdentityMap = vi.fn();
+    identityMapMock.mockReturnValue([
+      new Map([['OTHER-BANK|ACC', otherEntry]]),
+      setIdentityMap,
+    ]);
+    // The parsed file carries one identity. Keep the rest of the fixture's
+    // `send` behaviour intact by capturing the implementation set in
+    // `beforeEach` before overriding it.
+    const base = sendMock.getMockImplementation() as
+      | ((name: string, ...args: unknown[]) => unknown)
+      | undefined;
+    sendMock.mockImplementation((async (name: string, ...args: unknown[]) => {
+      if (name === 'transactions-parse-file') {
+        return { ...PARSED, ofxIdentities: ['BANK|ACC'] };
+      }
+      return base?.(name, ...args);
+    }) as never);
+
+    const { result } = await renderReview();
+    expect(setIdentityMap).not.toHaveBeenCalled();
+
+    // Apply through the normal path, which writes the identity map after a
+    // successful import.
+    await act(async () => {
+      await result.current.apply();
+    });
+
+    expect(setIdentityMap).toHaveBeenCalledTimes(1);
+    const written = setIdentityMap.mock.calls[0][0] as Map<
+      string,
+      typeof otherEntry & { hits: number }
+    >;
+    expect([...written.keys()].sort()).toEqual(['BANK|ACC', 'OTHER-BANK|ACC']);
+    expect(written.get('OTHER-BANK|ACC')).toEqual(otherEntry);
+    expect(written.get('BANK|ACC')?.accountId).toBe('a-1');
+    expect(written.get('BANK|ACC')?.hits).toBe(1);
+  });
+
+  it('does not prune entries when the account list has not loaded', async () => {
+    const otherEntry = {
+      accountId: 'a-deleted',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+      hits: 1,
+      lastN: [{ accountId: 'a-deleted', at: '2026-01-01T00:00:00.000Z' }],
+    };
+    const setIdentityMap = vi.fn();
+    identityMapMock.mockReturnValue([
+      new Map([['OTHER', otherEntry]]),
+      setIdentityMap,
+    ]);
+    const base = sendMock.getMockImplementation() as
+      | ((name: string, ...args: unknown[]) => unknown)
+      | undefined;
+    sendMock.mockImplementation((async (name: string, ...args: unknown[]) => {
+      if (name === 'transactions-parse-file') {
+        return { ...PARSED, ofxIdentities: ['BANK|ACC'] };
+      }
+      if (name === 'accounts-get') return [];
+      return base?.(name, ...args);
+    }) as never);
+
+    const { result } = await renderReview();
+    await act(async () => {
+      await result.current.apply();
+    });
+
+    expect(setIdentityMap).toHaveBeenCalledTimes(1);
+    const written = setIdentityMap.mock.calls[0][0] as Map<string, unknown>;
+    // An unloaded (empty) account list must not make every entry look
+    // deleted. The unrelated identity survives untouched.
+    expect(written.get('OTHER')).toEqual(otherEntry);
+  });
+
+  it('re-reads accounts on a re-parse instead of pruning against the old list', async () => {
+    const otherEntry = {
+      accountId: 'a-2',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+      hits: 1,
+      lastN: [{ accountId: 'a-2', at: '2026-01-01T00:00:00.000Z' }],
+    };
+    const setIdentityMap = vi.fn();
+    identityMapMock.mockReturnValue([
+      new Map([['OTHER', otherEntry]]),
+      setIdentityMap,
+    ]);
+    const base = sendMock.getMockImplementation() as
+      | ((name: string, ...args: unknown[]) => unknown)
+      | undefined;
+    sendMock.mockImplementation((async (name: string, ...args: unknown[]) => {
+      if (name === 'transactions-parse-file') {
+        return { ...PARSED, ofxIdentities: ['BANK|ACC'] };
+      }
+      return base?.(name, ...args);
+    }) as never);
+
+    const { wrapper } = testStore();
+    const view = renderHook(
+      ({ filename }: { filename: string }) =>
+        useImportReview({
+          accountId: 'a-1',
+          filename,
+          onImported: vi.fn(),
+        }),
+      { wrapper, initialProps: { filename: '/tmp/first.ofx' } },
+    );
+    await waitFor(() => expect(view.result.current.status).toBe('reviewing'));
+
+    // A re-parse with an empty (but loaded) account list must not prune:
+    // the flag is reset at the top of the effect and re-derived from the
+    // fresh list, so the old two-account list is never reused.
+    const current = sendMock.getMockImplementation() as
+      | ((name: string, ...args: unknown[]) => unknown)
+      | undefined;
+    sendMock.mockImplementation((async (name: string, ...args: unknown[]) => {
+      if (name === 'accounts-get') return [];
+      return current?.(name, ...args);
+    }) as never);
+    view.rerender({ filename: '/tmp/second.ofx' });
+    await waitFor(() => expect(view.result.current.status).toBe('reviewing'));
+
+    await act(async () => {
+      await view.result.current.apply();
+    });
+    const written = setIdentityMap.mock.calls[0][0] as Map<string, unknown>;
+    expect(written.get('OTHER')).toEqual(otherEntry);
   });
 });
