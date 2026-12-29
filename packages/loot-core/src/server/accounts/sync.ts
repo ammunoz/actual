@@ -881,19 +881,22 @@ export function compareFuzzyMatchCandidates(
  * inserted beside the orphaned mirror.
  *
  * A mirror carries `transfer_id`, which no ordinary row does. That is the
- * extra signal this query uses. It returns:
- *   - exactly one candidate -> the guard can safely bind the row to it;
- *   - two or more -> they are indistinguishable (same amount, close dates,
- *     no imported_id), so the guard MUST abstain rather than pick one at
- *     random. The caller raises `transfer-ambiguous` so the user can decide.
+ * extra signal this query uses. It returns one candidate for the guard to
+ * bind, or two or more so the caller flags ambiguity and lets the later
+ * fuzzy passes run instead of inserting a second transfer pair.
+ *
+ * Candidates live in the account being imported. The other account is only
+ * checked for the source leg that links back.
  */
 async function findTransferMirrorCandidates({
-  targetAccountId,
+  acctId,
+  transferAcctId,
   amount,
   date,
   excludedIds,
 }: {
-  targetAccountId: string;
+  acctId: string;
+  transferAcctId: string;
   amount: number;
   date: string;
   excludedIds: ReadonlySet<string>;
@@ -904,18 +907,21 @@ async function findTransferMirrorCandidates({
   // from A's debit is a credit in B, and B's statement for that transfer is
   // also a credit. So match the amount as-is, not its negation.
   //
-  // Only ALIVE mirrors are candidates. A mirror the user deleted is a
-  // deliberate act; binding a statement row onto it would write the import
-  // into an invisible, tombstoned row where it silently disappears. This
-  // is intentionally stricter than the FITID tier's reimportDeleted quirk.
+  // Only ALIVE mirrors with a live linking source are candidates; binding
+  // onto a tombstoned row would make the import silently disappear. This is
+  // intentionally stricter than the FITID tier's reimportDeleted quirk.
   const rows = await db.all<db.DbTransaction>(
-    `SELECT * FROM v_transactions_internal_alive
-     WHERE account = ?
-       AND amount = ?
-       AND date >= ? AND date <= ?
-       AND transfer_id IS NOT NULL
-       AND imported_id IS NULL`,
-    [targetAccountId, amount || 0, sevenDaysBefore, sevenDaysAfter],
+    `SELECT m.* FROM v_transactions_internal_alive m
+     WHERE m.account = ?
+       AND m.amount = ?
+       AND m.date >= ? AND m.date <= ?
+       AND m.transfer_id IS NOT NULL
+       AND m.imported_id IS NULL
+       AND EXISTS (SELECT 1 FROM v_transactions_internal_alive src
+                   WHERE src.id = m.transfer_id
+                     AND src.account = ?
+                     AND src.transfer_id = m.id)`,
+    [acctId, amount || 0, sevenDaysBefore, sevenDaysAfter, transferAcctId],
   );
   // A mirror already claimed by another row in this same batch is not a
   // candidate: two rows binding it would overwrite each other's updates.
@@ -1002,17 +1008,16 @@ export async function matchTransactions(
     }
 
     // A row whose (post-rule) payee is a transfer payee is the OTHER side
-    // of a transfer we already imported. Its mirror in the target account
-    // has no imported_id, so the FITID tier above cannot find it. Fall
-    // back to the mirror query — but only when there is exactly one
-    // candidate. With several identical mirrors there is no way to tell
-    // which one this row belongs to, so abstain and flag the ambiguity
-    // for the review instead of guessing.
+    // of a transfer we already imported. Its mirror in this account has no
+    // imported_id, so the FITID tier above cannot find it. Bind a single
+    // match; several mirrors set the ambiguity flag and fall through to the
+    // fuzzy passes.
     if (!match && trans.payee) {
       const payee = await db.getPayee(trans.payee);
       if (payee?.transfer_acct) {
         const mirrors = await findTransferMirrorCandidates({
-          targetAccountId: payee.transfer_acct,
+          acctId,
+          transferAcctId: payee.transfer_acct,
           amount: trans.amount,
           date: trans.date,
           excludedIds: new Set(hasMatched),

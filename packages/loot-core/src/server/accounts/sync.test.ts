@@ -783,81 +783,114 @@ describe('Account sync', () => {
         name: 'Account B',
         offbudget: 0,
       });
+      const transferPayeeA = (await db.getPayees()).find(
+        p => p.transfer_acct === accountA,
+      )!.id;
       const transferPayeeB = await db.insertPayee({
         id: 'transfer-two',
         name: '',
         transfer_acct: accountB,
       });
-      return { accountA, accountB, transferPayeeB };
+      return { accountA, accountB, transferPayeeA, transferPayeeB };
     }
 
-    test('binds a single unlabelled mirror instead of inserting a duplicate', async () => {
-      const { accountB, transferPayeeB } = await prepareTwoAccounts();
-
-      // An unlabelled mirror in B, as transfer.onInsert would create when
-      // a row in A was marked as a transfer to B: same amount/date as B's
-      // statement, no imported_id, and a transfer_id linking it to A. Its
-      // date is a week out, so the ordinary fuzzy tier (7-day window) would
-      // NOT pick it; only the guard can bind it.
+    async function insertTransferPair({
+      sourceId,
+      sourceAccount,
+      sourcePayee,
+      mirrorId,
+      mirrorAccount,
+      mirrorPayee,
+      date = '2024-04-05',
+    }: {
+      sourceId: string;
+      sourceAccount: string;
+      sourcePayee: string;
+      mirrorId: string;
+      mirrorAccount: string;
+      mirrorPayee: string;
+      date?: string;
+    }) {
+      // Insert both legs directly so no transfer hooks fire while setting up.
       await db.insertTransaction({
-        id: 'mirror-in-b',
-        account: accountB,
-        amount: 2000,
-        date: '2024-04-12',
-        transfer_id: 'source-in-a',
+        id: sourceId,
+        account: sourceAccount,
+        amount: -2000,
+        date,
+        payee: sourcePayee,
+        transfer_id: mirrorId,
       });
-      // A competing ordinary row with the same amount and a closer date,
-      // which the fuzzy tier WOULD pick. The guard must win over it.
+      await db.insertTransaction({
+        id: mirrorId,
+        account: mirrorAccount,
+        amount: 2000,
+        date,
+        payee: mirrorPayee,
+        transfer_id: sourceId,
+      });
+    }
+
+    test('binds the linked mirror over a closer ordinary row', async () => {
+      const { accountA, accountB, transferPayeeA, transferPayeeB } =
+        await prepareTwoAccounts();
+      await insertTransferPair({
+        sourceId: 'source-in-a',
+        sourceAccount: accountA,
+        sourcePayee: transferPayeeB,
+        mirrorId: 'mirror-in-b',
+        mirrorAccount: accountB,
+        mirrorPayee: transferPayeeA,
+        date: '2024-04-09',
+      });
       await db.insertTransaction({
         id: 'ordinary-in-b',
         account: accountB,
         amount: 2000,
         date: '2024-04-06',
+        payee: transferPayeeA,
       });
 
       const { added, updated } = await reconcileTransactions(accountB, [
         {
           date: '2024-04-05',
           amount: 2000,
-          payee: transferPayeeB,
+          payee: transferPayeeA,
           imported_id: 'b-statement-fitid',
         },
       ]);
 
       expect(added).toHaveLength(0);
-      // The guard bound the mirror even though the ordinary row was
-      // closer in date — proof this was not the fuzzy tier.
       expect(updated).toContain('mirror-in-b');
       expect(updated).not.toContain('ordinary-in-b');
-      const mirror = (await getAllTransactions()).find(
-        t => t.id === 'mirror-in-b',
-      );
+      const transactions = await getAllTransactions();
+      const mirror = transactions.find(t => t.id === 'mirror-in-b');
       expect(mirror.imported_id).toBe('b-statement-fitid');
       expect(mirror.transfer_id).toBe('source-in-a');
+      expect(
+        transactions.find(t => t.id === 'ordinary-in-b').imported_id,
+      ).toBeNull();
     });
 
     test('never binds a deleted mirror', async () => {
-      const { accountB, transferPayeeB } = await prepareTwoAccounts();
-
-      await db.insertTransaction({
-        id: 'deleted-mirror',
-        account: accountB,
-        amount: 2000,
-        date: '2024-04-05',
-        transfer_id: 'source-in-a',
+      const { accountA, accountB, transferPayeeA, transferPayeeB } =
+        await prepareTwoAccounts();
+      await insertTransferPair({
+        sourceId: 'source-in-a',
+        sourceAccount: accountA,
+        sourcePayee: transferPayeeB,
+        mirrorId: 'deleted-mirror',
+        mirrorAccount: accountB,
+        mirrorPayee: transferPayeeA,
       });
       await db.deleteTransaction(await db.getTransaction('deleted-mirror')!);
 
-      // A deleted mirror is a deliberate act. The guard never writes a
-      // statement row onto a tombstoned transaction, where the import
-      // would silently disappear — regardless of reimportDeleted.
       const result = await reconcileTransactions(
         accountB,
         [
           {
             date: '2024-04-05',
             amount: 2000,
-            payee: transferPayeeB,
+            payee: transferPayeeA,
             imported_id: 'b-statement-fitid',
           },
         ],
@@ -870,47 +903,129 @@ describe('Account sync', () => {
       expect(live).toBeDefined();
     });
 
-    test('flags ambiguity and abstains when several identical mirrors exist', async () => {
-      const { accountB, transferPayeeB } = await prepareTwoAccounts();
+    test('does not prefer a mirror whose source is deleted', async () => {
+      const { accountA, accountB, transferPayeeA, transferPayeeB } =
+        await prepareTwoAccounts();
+      await insertTransferPair({
+        sourceId: 'source-in-a',
+        sourceAccount: accountA,
+        sourcePayee: transferPayeeB,
+        mirrorId: 'mirror-in-b',
+        mirrorAccount: accountB,
+        mirrorPayee: transferPayeeA,
+        date: '2024-04-08',
+      });
+      await db.deleteTransaction(await db.getTransaction('source-in-a')!);
+      await db.insertTransaction({
+        id: 'ordinary-in-b',
+        account: accountB,
+        amount: 2000,
+        date: '2024-04-06',
+        payee: transferPayeeA,
+      });
 
-      for (const id of ['mirror-1', 'mirror-2']) {
-        await db.insertTransaction({
-          id,
-          account: accountB,
-          amount: 2000,
+      const { updated } = await reconcileTransactions(accountB, [
+        {
           date: '2024-04-05',
-          transfer_id: 'source-in-a',
+          amount: 2000,
+          payee: transferPayeeA,
+          imported_id: 'b-statement-fitid',
+        },
+      ]);
+
+      expect(updated).toContain('ordinary-in-b');
+      expect(updated).not.toContain('mirror-in-b');
+    });
+
+    test('flags ambiguity with two pairs and creates no new transaction', async () => {
+      const { accountA, accountB, transferPayeeA, transferPayeeB } =
+        await prepareTwoAccounts();
+      for (const id of ['1', '2']) {
+        await insertTransferPair({
+          sourceId: `source-${id}`,
+          sourceAccount: accountA,
+          sourcePayee: transferPayeeB,
+          mirrorId: `mirror-${id}`,
+          mirrorAccount: accountB,
+          mirrorPayee: transferPayeeA,
         });
       }
 
-      const result = await reconcileTransactions(
+      const preview = await reconcileTransactions(
         accountB,
         [
           {
             date: '2024-04-05',
             amount: 2000,
-            payee: transferPayeeB,
+            payee: transferPayeeA,
             imported_id: 'b-statement-fitid',
           },
         ],
         { isPreview: true },
       );
-
-      // The guard did not pick one at random: it flagged the ambiguity.
-      // The generic fuzzy tier may still reconcile the row against one of
-      // the identical mirrors (they are indistinguishable), but no SECOND
-      // mirror is created and the user is warned via the flag.
       expect(
-        result.ruledTransactions?.some(
+        preview.ruledTransactions?.some(
           trans =>
             (trans as { _ambiguousTransfer?: boolean })._ambiguousTransfer ===
             true,
         ),
       ).toBe(true);
-      const mirrors = (await getAllTransactions()).filter(
-        t => t.transfer_id === 'source-in-a',
+      expect(preview.added).toHaveLength(0);
+
+      const result = await reconcileTransactions(accountB, [
+        {
+          date: '2024-04-05',
+          amount: 2000,
+          payee: transferPayeeA,
+          imported_id: 'b-statement-fitid',
+        },
+      ]);
+      expect(result.added).toHaveLength(0);
+      expect(result.updated).toHaveLength(1);
+      expect(await getAllTransactions()).toHaveLength(4);
+      expect(
+        (await getAllTransactions()).filter(t => t.account === accountB),
+      ).toHaveLength(2);
+    });
+
+    test('never touches a transaction in the other account', async () => {
+      const { accountA, accountB, transferPayeeA } = await prepareTwoAccounts();
+      const accountC = await db.insertAccount({
+        id: 'three',
+        name: 'Account C',
+        offbudget: 0,
+      });
+      const transferPayeeC = await db.insertPayee({
+        id: 'transfer-three',
+        name: '',
+        transfer_acct: accountC,
+      });
+      await insertTransferPair({
+        sourceId: 'source-in-c',
+        sourceAccount: accountC,
+        sourcePayee: transferPayeeA,
+        mirrorId: 'incoming-in-a',
+        mirrorAccount: accountA,
+        mirrorPayee: transferPayeeC,
+      });
+
+      const { added, updated } = await reconcileTransactions(accountB, [
+        {
+          date: '2024-04-05',
+          amount: 2000,
+          payee: transferPayeeA,
+          imported_id: 'b-statement-fitid',
+        },
+      ]);
+
+      expect(updated).not.toContain('incoming-in-a');
+      expect(added).toHaveLength(1);
+      const incoming = (await getAllTransactions()).find(
+        t => t.id === 'incoming-in-a',
       );
-      expect(mirrors).toHaveLength(2);
+      expect(incoming.imported_id).toBeNull();
+      expect(incoming.payee).toBe(transferPayeeC);
+      expect(incoming.transfer_id).toBe('source-in-c');
     });
   });
 
