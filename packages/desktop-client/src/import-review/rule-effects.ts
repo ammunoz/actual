@@ -121,7 +121,7 @@ function valueFor(trans: ReportedRow, field: string): string | number | null {
  * transaction already in the budget takes the import's UPDATE path, where
  * the EXISTING value wins (`existing.category || trans.category`) — so a
  * rule cannot change it, and locking it would be a lie. A row the user
- * edited goes through `transaction-update`, which does not run the rules
+ * edited goes through `import-review-apply`, which does not run the rules
  * at all.
  *
  * The matched rows are named by their key, which is the transient preview

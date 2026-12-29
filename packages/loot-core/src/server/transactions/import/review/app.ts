@@ -142,23 +142,29 @@ async function applyImportReview({
       }
     }
 
-    const createdPayeeIds = new Map<string, string>();
+    const payeeIdsByName = new Map<string, string>();
     for (const { payeeNameToCreate } of survivingUpdates) {
       if (
         payeeNameToCreate === undefined ||
-        createdPayeeIds.has(payeeNameToCreate)
+        payeeIdsByName.has(payeeNameToCreate)
       ) {
+        continue;
+      }
+      // A retry after a failed import finds the payee the first try created.
+      const existing = await db.getPayeeByName(payeeNameToCreate);
+      if (existing) {
+        payeeIdsByName.set(payeeNameToCreate, existing.id);
         continue;
       }
       didChange = true;
       const id = await db.insertPayee({ name: payeeNameToCreate });
-      createdPayeeIds.set(payeeNameToCreate, id);
+      payeeIdsByName.set(payeeNameToCreate, id);
     }
 
     const updatesToWrite: ImportReviewTransactionUpdate[] =
       effectiveUpdates.map(({ update, payeeNameToCreate }) => {
         if (payeeNameToCreate === undefined) return update;
-        const payee = createdPayeeIds.get(payeeNameToCreate);
+        const payee = payeeIdsByName.get(payeeNameToCreate);
         return payee === undefined ? update : { ...update, payee };
       });
 

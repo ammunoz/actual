@@ -32,7 +32,7 @@
  *
  *     The review handles that case separately: the import preview reports
  *     which transaction each row matched, and a row the user edited is
- *     updated directly through `transaction-update`, using that id. See
+ *     updated directly through `import-review-apply`, using that id. See
  *     `buildUpdatePayload`.
  *
  * Pure: it takes the review state and the budget's payee/category lists and
@@ -82,7 +82,7 @@ export type BuildPayloadOpts = {
    * These rows are EXCLUDED from the import payload. The import's update
    * path keeps the existing payee, category and notes, so sending them
    * again would undo the edit that was just applied through
-   * `transaction-update`.
+   * `import-review-apply`.
    */
   updatedRowKeys?: ReadonlySet<string>;
   /**
@@ -606,15 +606,13 @@ export type BuildUpdateResult = {
 export type PendingUpdate = {
   /** The key of the row this update belongs to. */
   rowKey: string;
-  /** The update to send to `transaction-update`. */
+  /** The update to send to `import-review-apply`. */
   update: ImportReviewUpdate;
   /**
-   * The name of a payee that has to exist before the update can be sent.
+   * The name of a payee the user chose that does not exist yet.
    *
-   * `transaction-update` cannot create a payee from a name: `payee_name` is
-   * not a column on the transaction, only the import path resolves it. So
-   * when the user names a payee that does not exist yet, the caller has to
-   * create it and put its id on the update.
+   * It cannot go on the update, because `payee_name` is not a column on the
+   * transaction. `import-review-apply` creates it and sets its id.
    */
   payeeNameToCreate?: string;
 };
@@ -630,7 +628,7 @@ export type PendingUpdate = {
  * SECOND transaction.
  *
  * So a user's edit to an already-imported transaction is applied directly,
- * through `transaction-update`, using the transaction id the import preview
+ * through `import-review-apply`, using the transaction id the import preview
  * reported.
  *
  * Only the fields the user actually changed are sent. An edit being present

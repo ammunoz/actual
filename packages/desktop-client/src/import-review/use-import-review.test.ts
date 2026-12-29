@@ -9,6 +9,8 @@ import { act, renderHook, waitFor } from '@testing-library/react';
 
 import { addNotification } from '#notifications/notificationsSlice';
 
+import { identityPrefKey } from './ofx-identity-prefs';
+import { VENDOR_MAP_PREF } from './types';
 import { useCustomSyncedPref, useIdentityMap } from './use-custom-synced-pref';
 import {
   editsEqual,
@@ -284,7 +286,7 @@ describe('useImportReview', () => {
     prefMock.mockReset();
     prefMock.mockReturnValue([undefined, vi.fn()]);
     identityMapMock.mockReset();
-    identityMapMock.mockReturnValue([new Map(), vi.fn()]);
+    identityMapMock.mockReturnValue([new Map(), vi.fn(() => ({}))]);
     sendMock.mockImplementation((async (name: string) => {
       switch (name) {
         case 'payees-get':
@@ -304,13 +306,15 @@ describe('useImportReview', () => {
           // it, by FITID. Nothing is in the budget yet.
           return { data: [], dependencies: [] };
         case 'transactions-import':
-          // The import reports a change, so the apply counts as having
-          // changed something.
+          return { updatedPreview: [], added: [], updated: [], errors: [] };
+        case 'import-review-apply':
+          // The apply reports a change, so it counts as having changed
+          // something.
           return {
-            updatedPreview: [],
-            added: [{ id: 'trx-1' }],
+            added: ['trx-1'],
             updated: [],
             errors: [],
+            didChange: true,
           };
         default:
           throw new Error(`unexpected send: ${name}`);
@@ -1011,12 +1015,17 @@ describe('useImportReview', () => {
     });
 
     // Upstream's import takes ONE account per call, and every row of the
-    // file goes into the account the review was opened for.
-    const imports = sendMock.mock.calls.filter(
-      call => call[0] === 'transactions-import' && call[1]?.isPreview === false,
+    // file goes to that account through the single apply call.
+    const applies = sendMock.mock.calls.filter(
+      call => call[0] === 'import-review-apply',
     );
-    expect(imports).toHaveLength(1);
-    expect(imports[0][1]?.accountId).toBe('a-1');
+    expect(applies).toHaveLength(1);
+    expect(applies[0][1]).toEqual(
+      expect.objectContaining({
+        accountId: 'a-1',
+        transactions: expect.any(Array),
+      }),
+    );
   });
 
   it('marks the rows that landed, so the budget says what just arrived', async () => {
@@ -1036,11 +1045,13 @@ describe('useImportReview', () => {
         case 'query':
           return { data: [], dependencies: [] };
         case 'transactions-import':
+          return { updatedPreview: [], added: [], updated: [], errors: [] };
+        case 'import-review-apply':
           return {
-            updatedPreview: [],
             added: ['trx-1'],
             updated: ['trx-2'],
             errors: [],
+            didChange: true,
           };
         default:
           throw new Error(`unexpected send: ${name}`);
@@ -1095,7 +1106,7 @@ describe('useImportReview', () => {
     );
   });
 
-  it('creates a payee two rows need only once', async () => {
+  it('hands a new payee name to the single apply call for both updates', async () => {
     sendMock.mockImplementation((async (name: string) => {
       switch (name) {
         case 'payees-get':
@@ -1120,17 +1131,10 @@ describe('useImportReview', () => {
             ],
             dependencies: [],
           };
-        case 'payee-create':
-          return 'p-new';
-        case 'transaction-update':
-          return {};
         case 'transactions-import':
-          return {
-            updatedPreview: [],
-            added: [],
-            updated: [],
-            errors: [],
-          };
+          return { updatedPreview: [], added: [], updated: [], errors: [] };
+        case 'import-review-apply':
+          return { added: [], updated: [], errors: [], didChange: true };
         default:
           throw new Error(`unexpected send: ${name}`);
       }
@@ -1147,13 +1151,22 @@ describe('useImportReview', () => {
       await result.current.apply();
     });
 
-    // `payee-create` does not dedupe by name — it always inserts — so a
-    // payee two rows need has to be created once.
-    const creates = sendMock.mock.calls.filter(
-      call => call[0] === 'payee-create',
+    const applies = sendMock.mock.calls.filter(
+      call => call[0] === 'import-review-apply',
     );
-    expect(creates).toHaveLength(1);
-    expect(creates[0][1]).toEqual({ name: 'Brand New Payee' });
+    expect(applies).toHaveLength(1);
+    const updates = (
+      applies[0][1] as { updates: { payeeNameToCreate?: string }[] }
+    ).updates;
+    expect(updates).toHaveLength(2);
+    expect(updates.every(u => u.payeeNameToCreate === 'Brand New Payee')).toBe(
+      true,
+    );
+    // The server creates the payee once, in the same undone call.
+    expect(sendMock).not.toHaveBeenCalledWith(
+      'payee-create',
+      expect.anything(),
+    );
   });
 
   it('writes nothing when a row cannot be imported', async () => {
@@ -1169,16 +1182,11 @@ describe('useImportReview', () => {
       await result.current.apply();
     });
 
-    // Nothing was written: the payload is built before anything is
-    // written.
-    const imports = sendMock.mock.calls.filter(
-      call => call[0] === 'transactions-import' && call[1]?.isPreview === false,
+    // Nothing was written: the payload is built before anything is sent.
+    expect(sendMock).not.toHaveBeenCalledWith(
+      'import-review-apply',
+      expect.anything(),
     );
-    expect(imports).toHaveLength(0);
-    const updates = sendMock.mock.calls.filter(
-      call => call[0] === 'transaction-update',
-    );
-    expect(updates).toHaveLength(0);
   });
 
   // A review that was put aside: two rows, both pending.
@@ -1585,15 +1593,10 @@ describe('useImportReview', () => {
             data: [{ id: 'txn-1', imported_id: 'FITID-1', account: 'a-1' }],
             dependencies: [],
           };
-        case 'transaction-update':
-          return {};
         case 'transactions-import':
-          return {
-            updatedPreview: [],
-            added: [],
-            updated: [],
-            errors: [],
-          };
+          return { updatedPreview: [], added: [], updated: [], errors: [] };
+        case 'import-review-apply':
+          return { added: [], updated: [], errors: [], didChange: true };
         default:
           throw new Error(`unexpected send: ${name}`);
       }
@@ -1611,10 +1614,16 @@ describe('useImportReview', () => {
 
     expect(result.current.error).toBeNull();
     expect(sendMock).toHaveBeenCalledWith(
-      'transaction-update',
+      'import-review-apply',
       expect.objectContaining({
-        id: 'txn-1',
-        notes: 'a note from the review',
+        updates: expect.arrayContaining([
+          {
+            update: expect.objectContaining({
+              id: 'txn-1',
+              notes: 'a note from the review',
+            }),
+          },
+        ]),
       }),
     );
   });
@@ -1689,17 +1698,10 @@ describe('useImportReview', () => {
             ],
             dependencies: [],
           };
-        case 'transaction-update':
-          return {};
-        case 'transactions-batch-update':
-          return { added: [], updated: [], deleted: [] };
         case 'transactions-import':
-          return {
-            updatedPreview: [],
-            added: [],
-            updated: [],
-            errors: [],
-          };
+          return { updatedPreview: [], added: [], updated: [], errors: [] };
+        case 'import-review-apply':
+          return { added: [], updated: [], errors: [], didChange: true };
         default:
           throw new Error(`unexpected send: ${name}`);
       }
@@ -1720,20 +1722,15 @@ describe('useImportReview', () => {
       await result.current.apply();
     });
 
-    expect(sendMock).not.toHaveBeenCalledWith(
-      'transaction-update',
-      expect.anything(),
+    const applyCall = sendMock.mock.calls.find(
+      call => call[0] === 'import-review-apply',
     );
-    expect(sendMock).not.toHaveBeenCalledWith(
-      'transactions-batch-update',
-      expect.anything(),
+    expect(applyCall).toBeDefined();
+    expect(applyCall?.[1]).toEqual(
+      expect.objectContaining({ updates: [], splits: [] }),
     );
-    const importCall = sendMock.mock.calls.find(
-      call => call[0] === 'transactions-import' && call[1]?.isPreview === false,
-    );
-    expect(importCall).toBeDefined();
     const payload = (
-      importCall?.[1] as { transactions: Record<string, unknown>[] }
+      applyCall?.[1] as { transactions: Record<string, unknown>[] }
     ).transactions;
     expect(payload).toEqual(
       expect.arrayContaining([
@@ -1788,17 +1785,10 @@ describe('useImportReview', () => {
             ],
             dependencies: [],
           };
-        case 'transaction-update':
-          return {};
-        case 'transactions-batch-update':
-          return { added: [], updated: [], deleted: [] };
         case 'transactions-import':
-          return {
-            updatedPreview: [],
-            added: [],
-            updated: [],
-            errors: [],
-          };
+          return { updatedPreview: [], added: [], updated: [], errors: [] };
+        case 'import-review-apply':
+          return { added: [], updated: [], errors: [], didChange: true };
         default:
           throw new Error(`unexpected send: ${name}`);
       }
@@ -1816,13 +1806,9 @@ describe('useImportReview', () => {
       await result.current.apply();
     });
 
-    expect(sendMock).not.toHaveBeenCalledWith(
-      'transaction-update',
-      expect.anything(),
-    );
-    expect(sendMock).not.toHaveBeenCalledWith(
-      'transactions-batch-update',
-      expect.anything(),
+    expect(sendMock).toHaveBeenCalledWith(
+      'import-review-apply',
+      expect.objectContaining({ updates: [], splits: [] }),
     );
     expect(dispatch).not.toHaveBeenCalledWith(
       addNotification({
@@ -1871,14 +1857,14 @@ describe('useImportReview', () => {
             data: [{ id: 'txn-1', imported_id: 'SAME', account: 'a-1' }],
             dependencies: [],
           };
-        case 'transaction-update':
-          return {};
         case 'transactions-import':
+          return { updatedPreview: [], added: [], updated: [], errors: [] };
+        case 'import-review-apply':
           return {
-            updatedPreview: [],
-            added: [{ id: 'trx-new' }],
+            added: ['trx-new'],
             updated: [],
             errors: [],
+            didChange: true,
           };
         default:
           throw new Error(`unexpected send: ${name}`);
@@ -1902,11 +1888,14 @@ describe('useImportReview', () => {
     expect(applied).toBe(true);
     // Only the first edited row became a direct UPDATE. The second stayed
     // on the import path (skipped by the gate), so its edit could not land.
-    const updates = sendMock.mock.calls.filter(
-      call => call[0] === 'transaction-update',
+    const applies = sendMock.mock.calls.filter(
+      call => call[0] === 'import-review-apply',
     );
+    expect(applies).toHaveLength(1);
+    const updates = (applies[0][1] as { updates: { update: unknown }[] })
+      .updates;
     expect(updates).toHaveLength(1);
-    expect(updates[0][1]).toEqual(
+    expect(updates[0].update).toEqual(
       expect.objectContaining({
         id: 'txn-1',
         notes: 'the edit that lands',
@@ -1984,17 +1973,10 @@ describe('useImportReview', () => {
             dependencies: [],
           };
         }
-        case 'transactions-batch-update':
-          return { added: [], updated: [], deleted: [] };
-        case 'transaction-update':
-          return {};
         case 'transactions-import':
-          return {
-            updatedPreview: [],
-            added: [],
-            updated: [],
-            errors: [],
-          };
+          return { updatedPreview: [], added: [], updated: [], errors: [] };
+        case 'import-review-apply':
+          return { added: [], updated: [], errors: [], didChange: false };
         default:
           throw new Error(`unexpected send: ${name}`);
       }
@@ -2025,13 +2007,9 @@ describe('useImportReview', () => {
     expect(applied).toBe(false);
     // Neither path wrote the held row: no split reconciliation and no
     // direct transaction update.
-    expect(sendMock).not.toHaveBeenCalledWith(
-      'transactions-batch-update',
-      expect.anything(),
-    );
-    expect(sendMock).not.toHaveBeenCalledWith(
-      'transaction-update',
-      expect.anything(),
+    expect(sendMock).toHaveBeenCalledWith(
+      'import-review-apply',
+      expect.objectContaining({ updates: [], splits: [] }),
     );
   });
 
@@ -2070,14 +2048,14 @@ describe('useImportReview', () => {
             data: [{ id: 'txn-1', imported_id: 'SAME', account: 'a-1' }],
             dependencies: [],
           };
-        case 'transaction-update':
-          return {};
         case 'transactions-import':
+          return { updatedPreview: [], added: [], updated: [], errors: [] };
+        case 'import-review-apply':
           return {
-            updatedPreview: [],
-            added: [{ id: 'trx-new' }],
+            added: ['trx-new'],
             updated: [],
             errors: [],
+            didChange: true,
           };
         default:
           throw new Error(`unexpected send: ${name}`);
@@ -2095,11 +2073,14 @@ describe('useImportReview', () => {
       await result.current.apply();
     });
 
-    const updates = sendMock.mock.calls.filter(
-      call => call[0] === 'transaction-update',
+    const applies = sendMock.mock.calls.filter(
+      call => call[0] === 'import-review-apply',
     );
+    expect(applies).toHaveLength(1);
+    const updates = (applies[0][1] as { updates: { update: unknown }[] })
+      .updates;
     expect(updates).toHaveLength(1);
-    expect(updates[0][1]).toEqual(
+    expect(updates[0].update).toEqual(
       expect.objectContaining({ id: 'txn-1', notes: 'the edit that lands' }),
     );
     // The dropped row has no edit to lose, so it is not warned about.
@@ -2146,14 +2127,14 @@ describe('useImportReview', () => {
             data: [{ id: 'txn-1', imported_id: 'SAME', account: 'a-1' }],
             dependencies: [],
           };
-        case 'transaction-update':
-          return {};
         case 'transactions-import':
+          return { updatedPreview: [], added: [], updated: [], errors: [] };
+        case 'import-review-apply':
           return {
-            updatedPreview: [],
-            added: [{ id: 'trx-new' }],
+            added: ['trx-new'],
             updated: [],
             errors: [],
+            didChange: true,
           };
         default:
           throw new Error(`unexpected send: ${name}`);
@@ -2170,11 +2151,14 @@ describe('useImportReview', () => {
       await result.current.apply();
     });
 
-    const updates = sendMock.mock.calls.filter(
-      call => call[0] === 'transaction-update',
+    const applies = sendMock.mock.calls.filter(
+      call => call[0] === 'import-review-apply',
     );
+    expect(applies).toHaveLength(1);
+    const updates = (applies[0][1] as { updates: { update: unknown }[] })
+      .updates;
     expect(updates).toHaveLength(1);
-    expect(updates[0][1]).toEqual(
+    expect(updates[0].update).toEqual(
       expect.objectContaining({ id: 'txn-1', notes: 'applied edit' }),
     );
     expect(dispatch).toHaveBeenCalledWith(
@@ -2206,14 +2190,14 @@ describe('useImportReview', () => {
             data: [{ id: 'txn-1', imported_id: 'FITID-1', account: 'a-1' }],
             dependencies: [],
           };
-        case 'transaction-update':
-          return {};
         case 'transactions-import':
+          return { updatedPreview: [], added: [], updated: [], errors: [] };
+        case 'import-review-apply':
           return {
-            updatedPreview: [],
-            added: [{ id: 'trx-new' }],
+            added: ['trx-new'],
             updated: [],
             errors: [],
+            didChange: true,
           };
         default:
           throw new Error(`unexpected send: ${name}`);
@@ -2255,15 +2239,10 @@ describe('useImportReview', () => {
             data: [{ id: 'txn-1', imported_id: 'FITID-1', account: 'a-1' }],
             dependencies: [],
           };
-        case 'transaction-update':
-          return {};
         case 'transactions-import':
-          return {
-            updatedPreview: [],
-            added: [],
-            updated: [],
-            errors: [],
-          };
+          return { updatedPreview: [], added: [], updated: [], errors: [] };
+        case 'import-review-apply':
+          return { added: [], updated: [], errors: [], didChange: false };
         default:
           throw new Error(`unexpected send: ${name}`);
       }
@@ -2284,9 +2263,9 @@ describe('useImportReview', () => {
     // With nothing to change, the review says so rather than writing a
     // no-op UPDATE to a transaction that is already in the budget.
     expect(applied).toBe(false);
-    expect(sendMock).not.toHaveBeenCalledWith(
-      'transaction-update',
-      expect.anything(),
+    expect(sendMock).toHaveBeenCalledWith(
+      'import-review-apply',
+      expect.objectContaining({ updates: [] }),
     );
   });
 
@@ -2312,15 +2291,10 @@ describe('useImportReview', () => {
             data: [{ id: 'txn-1', imported_id: 'FITID-1', account: 'a-1' }],
             dependencies: [],
           };
-        case 'transaction-update':
-          return {};
         case 'transactions-import':
-          return {
-            updatedPreview: [],
-            added: [],
-            updated: [],
-            errors: [],
-          };
+          return { updatedPreview: [], added: [], updated: [], errors: [] };
+        case 'import-review-apply':
+          return { added: [], updated: [], errors: [], didChange: true };
         default:
           throw new Error(`unexpected send: ${name}`);
       }
@@ -2342,10 +2316,16 @@ describe('useImportReview', () => {
 
     expect(result.current.error).toBeNull();
     expect(sendMock).toHaveBeenCalledWith(
-      'transaction-update',
+      'import-review-apply',
       expect.objectContaining({
-        id: 'txn-1',
-        payee: 'p-1',
+        updates: expect.arrayContaining([
+          {
+            update: expect.objectContaining({
+              id: 'txn-1',
+              payee: 'p-1',
+            }),
+          },
+        ]),
       }),
     );
   });
@@ -2398,15 +2378,10 @@ describe('useImportReview', () => {
             ],
             dependencies: [],
           };
-        case 'transactions-batch-update':
-          return { added: [], updated: [], deleted: [] };
         case 'transactions-import':
-          return {
-            updatedPreview: [],
-            added: [],
-            updated: [],
-            errors: [],
-          };
+          return { updatedPreview: [], added: [], updated: [], errors: [] };
+        case 'import-review-apply':
+          return { added: [], updated: [], errors: [], didChange: true };
         default:
           throw new Error(`unexpected send: ${name}`);
       }
@@ -2429,27 +2404,32 @@ describe('useImportReview', () => {
       await result.current.apply();
     });
 
-    // The legs were rewritten, and the row was NOT sent to the import:
-    // the import's update path cannot touch the legs.
-    expect(sendMock).toHaveBeenCalledWith(
-      'transactions-batch-update',
-      expect.objectContaining({
-        updated: expect.arrayContaining([
-          expect.objectContaining({ id: 'txn-1', is_parent: true }),
-          expect.objectContaining({ id: 'child-1', amount: -1500 }),
-        ]),
-      }),
+    // The legs travel as a split of the matched transaction in the single
+    // apply call, and the row is NOT sent to the import: the import's update
+    // path cannot touch the legs.
+    const applyCall = sendMock.mock.calls.find(
+      call => call[0] === 'import-review-apply',
     );
-
-    // The legs are asked for GROUPED under their parent. Without that
-    // option the query leaves the split parents out, and the
-    // reconciliation would find nothing to reconcile.
-    const queryCalls = sendMock.mock.calls.filter(call => call[0] === 'query');
-    const reconciliationQuery = queryCalls[queryCalls.length - 1];
-    expect(reconciliationQuery?.[1]).toEqual(
-      expect.objectContaining({
-        tableOptions: expect.objectContaining({ splits: 'grouped' }),
-      }),
+    expect(applyCall).toBeDefined();
+    const args = applyCall?.[1] as {
+      splits: unknown[];
+      transactions: Record<string, unknown>[];
+    };
+    expect(args.splits).toEqual([
+      {
+        parentId: 'txn-1',
+        legs: [
+          { amountCents: -1500, categoryId: 'c-1' },
+          { amountCents: -1000, categoryId: 'c-1' },
+        ],
+        targetCents: -2500,
+        isTransfer: false,
+        date: undefined,
+        importedId: 'FITID-1',
+      },
+    ]);
+    expect(args.transactions.some(t => t.imported_id === 'FITID-1')).toBe(
+      false,
     );
   });
 
@@ -2493,15 +2473,10 @@ describe('useImportReview', () => {
             ],
             dependencies: [],
           };
-        case 'transactions-batch-update':
-          return { added: [], updated: [], deleted: [] };
         case 'transactions-import':
-          return {
-            updatedPreview: [],
-            added: [],
-            updated: [],
-            errors: [],
-          };
+          return { updatedPreview: [], added: [], updated: [], errors: [] };
+        case 'import-review-apply':
+          return { added: [], updated: [], errors: [], didChange: true };
         default:
           throw new Error(`unexpected send: ${name}`);
       }
@@ -2522,26 +2497,21 @@ describe('useImportReview', () => {
       await result.current.apply();
     });
 
-    expect(sendMock).toHaveBeenCalledWith(
-      'transactions-batch-update',
-      expect.objectContaining({
-        added: expect.arrayContaining([
-          expect.objectContaining({ date: '2026-09-09' }),
-        ]),
-        updated: expect.arrayContaining([
-          expect.objectContaining({
-            id: 'txn-1',
-            is_parent: true,
-            date: '2026-09-09',
-            imported_id: 'FITID-1',
-          }),
-          expect.objectContaining({
-            id: 'child-1',
-            date: '2026-09-09',
-          }),
-        ]),
-      }),
+    const applyCall = sendMock.mock.calls.find(
+      call => call[0] === 'import-review-apply',
     );
+    const args = applyCall?.[1] as { splits: unknown[] };
+    expect(args.splits).toEqual([
+      expect.objectContaining({
+        parentId: 'txn-1',
+        date: '2026-09-09',
+        importedId: 'FITID-1',
+        legs: [
+          { amountCents: -1500, categoryId: 'c-1' },
+          { amountCents: -1000, categoryId: 'c-1' },
+        ],
+      }),
+    ]);
   });
 
   it('shows a matched split as display context, not an edit', async () => {
@@ -2662,15 +2632,8 @@ describe('useImportReview', () => {
             ],
             dependencies: [],
           };
-        case 'transactions-batch-update':
-          return { added: [], updated: [], deleted: [] };
         case 'transactions-import':
-          return {
-            updatedPreview: [],
-            added: [],
-            updated: [],
-            errors: [],
-          };
+          return { updatedPreview: [], added: [], updated: [], errors: [] };
         default:
           throw new Error(`unexpected send: ${name}`);
       }
@@ -2695,7 +2658,7 @@ describe('useImportReview', () => {
     expect(result.current.error).toContain('The legs do not add up');
     // No budget write happened: the split is still in the review.
     expect(sendMock).not.toHaveBeenCalledWith(
-      'transactions-batch-update',
+      'import-review-apply',
       expect.anything(),
     );
     expect(result.current.state?.rows[0].edits.splits).toEqual([
@@ -2914,11 +2877,11 @@ describe('useImportReview', () => {
     ]);
   });
 
-  it('writes the vendor map when the import succeeds', async () => {
+  it('sends the vendor map in the apply call and saves no preference separately', async () => {
     const setPref = vi.fn();
     prefMock.mockReturnValue([undefined, setPref]);
 
-    const { result } = await renderReview();
+    const { result, dispatch } = await renderReview();
     act(() => {
       result.current.edit(
         0,
@@ -2931,9 +2894,69 @@ describe('useImportReview', () => {
       await result.current.apply();
     });
 
-    expect(setPref).toHaveBeenCalledTimes(1);
-    const written = JSON.parse(setPref.mock.calls[0][0]);
+    const applyCall = sendMock.mock.calls.find(
+      call => call[0] === 'import-review-apply',
+    );
+    expect(applyCall).toBeDefined();
+    const args = applyCall?.[1] as { prefs: Record<string, string | null> };
+    const written = JSON.parse(args.prefs[VENDOR_MAP_PREF]!);
     expect(written.entries['Demo Vendor']).toBe('p-1');
+    expect(setPref).not.toHaveBeenCalled();
+    expect(sendMock).not.toHaveBeenCalledWith(
+      'preferences/save',
+      expect.anything(),
+    );
+    expect(dispatch).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'prefs/mergeSyncedPrefs',
+        payload: expect.objectContaining({
+          [VENDOR_MAP_PREF]: expect.any(String),
+        }),
+      }),
+    );
+  });
+
+  it('sends identity prefs in the apply call and merges them without a separate save', async () => {
+    const setPref = vi.fn();
+    prefMock.mockReturnValue([undefined, setPref]);
+    const changesFor = vi.fn(() => ({
+      [identityPrefKey('BANK|ACC')]: 'encoded-entry',
+    }));
+    identityMapMock.mockReturnValue([new Map(), changesFor]);
+    const base = sendMock.getMockImplementation() as
+      | ((name: string, ...args: unknown[]) => unknown)
+      | undefined;
+    sendMock.mockImplementation((async (name: string, ...args: unknown[]) => {
+      if (name === 'transactions-parse-file') {
+        return { ...PARSED, ofxIdentities: ['BANK|ACC'] };
+      }
+      return base?.(name, ...args);
+    }) as never);
+
+    const { result, dispatch } = await renderReview();
+    await act(async () => {
+      await result.current.apply();
+    });
+
+    const applyCall = sendMock.mock.calls.find(
+      call => call[0] === 'import-review-apply',
+    );
+    const args = applyCall?.[1] as { prefs: Record<string, string | null> };
+    expect(args.prefs[identityPrefKey('BANK|ACC')]).toBe('encoded-entry');
+    expect(changesFor).toHaveBeenCalledTimes(1);
+    expect(setPref).not.toHaveBeenCalled();
+    expect(sendMock).not.toHaveBeenCalledWith(
+      'preferences/save',
+      expect.anything(),
+    );
+    expect(dispatch).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'prefs/mergeSyncedPrefs',
+        payload: expect.objectContaining({
+          [identityPrefKey('BANK|ACC')]: 'encoded-entry',
+        }),
+      }),
+    );
   });
 
   it('keeps a confirmed payee through a no-op re-confirmation', async () => {
@@ -2965,10 +2988,14 @@ describe('useImportReview', () => {
       await result.current.apply();
     });
 
-    expect(setPref).toHaveBeenCalledTimes(1);
-    expect(JSON.parse(setPref.mock.calls[0][0]).entries['Demo Vendor']).toBe(
-      'p-1',
+    const applyCall = sendMock.mock.calls.find(
+      call => call[0] === 'import-review-apply',
     );
+    const args = applyCall?.[1] as { prefs: Record<string, string | null> };
+    expect(
+      JSON.parse(args.prefs[VENDOR_MAP_PREF]!).entries['Demo Vendor'],
+    ).toBe('p-1');
+    expect(setPref).not.toHaveBeenCalled();
   });
 
   it('does not write a vendor map entry for a payee whose name is the raw name', async () => {
@@ -2990,16 +3017,24 @@ describe('useImportReview', () => {
       await result.current.apply();
     });
 
+    const applyCall = sendMock.mock.calls.find(
+      call => call[0] === 'import-review-apply',
+    );
+    const args = applyCall?.[1] as { prefs: Record<string, string | null> };
+    expect(args.prefs).toEqual({});
     expect(setPref).not.toHaveBeenCalled();
   });
 
-  it('does not write the vendor map when the import changed nothing', async () => {
+  it('does not merge prefs when the import changed nothing', async () => {
     // The choices were not used, so they are not worth remembering.
     const setPref = vi.fn();
     prefMock.mockReturnValue([undefined, setPref]);
     sendMock.mockImplementation((async (name: string) => {
       if (name === 'transactions-import') {
         return { updatedPreview: [], added: [], updated: [], errors: [] };
+      }
+      if (name === 'import-review-apply') {
+        return { added: [], updated: [], errors: [], didChange: false };
       }
       if (name === 'payees-get') return PAYEES;
       if (name === 'accounts-get') return ACCOUNTS;
@@ -3010,7 +3045,7 @@ describe('useImportReview', () => {
       throw new Error(`unexpected send: ${name}`);
     }) as never);
 
-    const { result } = await renderReview();
+    const { result, dispatch } = await renderReview();
     act(() => {
       result.current.edit(
         0,
@@ -3024,6 +3059,9 @@ describe('useImportReview', () => {
     });
 
     expect(setPref).not.toHaveBeenCalled();
+    expect(dispatch).not.toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'prefs/mergeSyncedPrefs' }),
+    );
   });
 
   it('does not remember a payee choice for a row the user dropped', async () => {
@@ -3055,10 +3093,14 @@ describe('useImportReview', () => {
       await result.current.apply();
     });
 
-    expect(setPref).toHaveBeenCalledTimes(1);
-    const written = JSON.parse(setPref.mock.calls[0][0]);
+    const applyCall = sendMock.mock.calls.find(
+      call => call[0] === 'import-review-apply',
+    );
+    const args = applyCall?.[1] as { prefs: Record<string, string | null> };
+    const written = JSON.parse(args.prefs[VENDOR_MAP_PREF]!);
     expect(written.entries['Demo Other']).toBe('p-1');
     expect(written.entries['Demo Vendor']).toBeUndefined();
+    expect(setPref).not.toHaveBeenCalled();
   });
 
   it('forgets a vendor map entry the user undid', async () => {
@@ -3081,6 +3123,11 @@ describe('useImportReview', () => {
       await result.current.apply();
     });
 
+    const applyCall = sendMock.mock.calls.find(
+      call => call[0] === 'import-review-apply',
+    );
+    const args = applyCall?.[1] as { prefs: Record<string, string | null> };
+    expect(args.prefs).toEqual({});
     expect(setPref).not.toHaveBeenCalled();
   });
 
@@ -3099,17 +3146,17 @@ describe('useImportReview', () => {
 
     expect(first).toBe(true);
     expect(second).toBe(false);
-    const imports = sendMock.mock.calls.filter(
-      call => call[0] === 'transactions-import' && call[1]?.isPreview === false,
+    const applies = sendMock.mock.calls.filter(
+      call => call[0] === 'import-review-apply',
     );
-    expect(imports).toHaveLength(1);
+    expect(applies).toHaveLength(1);
   });
 
   it('allows a retry after an apply fails', async () => {
     // A failure must RELEASE the reentrancy guard: the user has to be able
     // to press Import again after a transient server error.
     let failOnce = true;
-    sendMock.mockImplementation((async (name: string, args: unknown) => {
+    sendMock.mockImplementation((async (name: string) => {
       switch (name) {
         case 'payees-get':
           return PAYEES;
@@ -3123,20 +3170,19 @@ describe('useImportReview', () => {
           return PARSED;
         case 'query':
           return { data: [], dependencies: [] };
-        case 'transactions-import': {
-          if ((args as { isPreview?: boolean })?.isPreview === false) {
-            if (failOnce) {
-              failOnce = false;
-              throw new Error('server unavailable');
-            }
-            return {
-              updatedPreview: [],
-              added: [{ id: 'trx-1' }],
-              updated: [],
-              errors: [],
-            };
-          }
+        case 'transactions-import':
           return { updatedPreview: [], added: [], updated: [], errors: [] };
+        case 'import-review-apply': {
+          if (failOnce) {
+            failOnce = false;
+            throw new Error('server unavailable');
+          }
+          return {
+            added: ['trx-1'],
+            updated: [],
+            errors: [],
+            didChange: true,
+          };
         }
         default:
           throw new Error(`unexpected send: ${name}`);
@@ -3150,16 +3196,19 @@ describe('useImportReview', () => {
     await act(async () => {
       first = await result.current.apply();
     });
+    expect(result.current.error).toBe(
+      'The import into Demo Checking failed: server unavailable',
+    );
     await act(async () => {
       second = await result.current.apply();
     });
 
     expect(first).toBe(false);
     expect(second).toBe(true);
-    const imports = sendMock.mock.calls.filter(
-      call => call[0] === 'transactions-import' && call[1]?.isPreview === false,
+    const applies = sendMock.mock.calls.filter(
+      call => call[0] === 'import-review-apply',
     );
-    expect(imports).toHaveLength(2);
+    expect(applies).toHaveLength(2);
   });
 
   it('uses refreshed rule effects when apply follows an edit immediately', async () => {
@@ -3205,13 +3254,15 @@ describe('useImportReview', () => {
                 : [],
             };
           }
+          return { updatedPreview: [], added: [], updated: [], errors: [] };
+        }
+        case 'import-review-apply':
           return {
-            updatedPreview: [],
-            added: [{ id: 'trx-1' }],
+            added: ['trx-1'],
             updated: [],
             errors: [],
+            didChange: true,
           };
-        }
         default:
           throw new Error(`unexpected send: ${name}`);
       }
@@ -3223,14 +3274,15 @@ describe('useImportReview', () => {
       await result.current.apply();
     });
 
-    const imports = sendMock.mock.calls.filter(
-      call => call[0] === 'transactions-import' && call[1]?.isPreview === false,
+    const applies = sendMock.mock.calls.filter(
+      call => call[0] === 'import-review-apply',
     );
-    expect(imports).toHaveLength(1);
-    const transactions = imports[0][1]?.transactions as {
-      category?: string;
-      notes?: string;
-    }[];
+    expect(applies).toHaveLength(1);
+    const transactions = (
+      applies[0][1] as {
+        transactions: { category?: string; notes?: string }[];
+      }
+    ).transactions;
     expect(transactions[0].category).toBe('c-1');
     // The edit itself must be in the payload too. `apply` reads the state
     // ref, not the state its closure captured before the keypress.
@@ -3322,10 +3374,10 @@ describe('useImportReview', () => {
       hits: 1,
       lastN: [{ accountId: 'a-2', at: '2026-01-01T00:00:00.000Z' }],
     };
-    const setIdentityMap = vi.fn();
+    const changesFor = vi.fn((_next: ReadonlyMap<string, unknown>) => ({}));
     identityMapMock.mockReturnValue([
       new Map([['OTHER-BANK|ACC', otherEntry]]),
-      setIdentityMap,
+      changesFor,
     ]);
     // The parsed file carries one identity. Keep the rest of the fixture's
     // `send` behaviour intact by capturing the implementation set in
@@ -3341,16 +3393,16 @@ describe('useImportReview', () => {
     }) as never);
 
     const { result } = await renderReview();
-    expect(setIdentityMap).not.toHaveBeenCalled();
+    expect(changesFor).not.toHaveBeenCalled();
 
-    // Apply through the normal path, which writes the identity map after a
-    // successful import.
+    // Apply through the normal path, which computes the identity-map diff
+    // for a successful import.
     await act(async () => {
       await result.current.apply();
     });
 
-    expect(setIdentityMap).toHaveBeenCalledTimes(1);
-    const written = setIdentityMap.mock.calls[0][0] as Map<
+    expect(changesFor).toHaveBeenCalledTimes(1);
+    const written = changesFor.mock.calls[0][0] as unknown as Map<
       string,
       typeof otherEntry & { hits: number }
     >;
@@ -3367,10 +3419,10 @@ describe('useImportReview', () => {
       hits: 1,
       lastN: [{ accountId: 'a-deleted', at: '2026-01-01T00:00:00.000Z' }],
     };
-    const setIdentityMap = vi.fn();
+    const changesFor = vi.fn((_next: ReadonlyMap<string, unknown>) => ({}));
     identityMapMock.mockReturnValue([
       new Map([['OTHER', otherEntry]]),
-      setIdentityMap,
+      changesFor,
     ]);
     const base = sendMock.getMockImplementation() as
       | ((name: string, ...args: unknown[]) => unknown)
@@ -3388,8 +3440,11 @@ describe('useImportReview', () => {
       await result.current.apply();
     });
 
-    expect(setIdentityMap).toHaveBeenCalledTimes(1);
-    const written = setIdentityMap.mock.calls[0][0] as Map<string, unknown>;
+    expect(changesFor).toHaveBeenCalledTimes(1);
+    const written = changesFor.mock.calls[0][0] as unknown as Map<
+      string,
+      unknown
+    >;
     // An unloaded (empty) account list must not make every entry look
     // deleted. The unrelated identity survives untouched.
     expect(written.get('OTHER')).toEqual(otherEntry);
@@ -3402,10 +3457,10 @@ describe('useImportReview', () => {
       hits: 1,
       lastN: [{ accountId: 'a-2', at: '2026-01-01T00:00:00.000Z' }],
     };
-    const setIdentityMap = vi.fn();
+    const changesFor = vi.fn((_next: ReadonlyMap<string, unknown>) => ({}));
     identityMapMock.mockReturnValue([
       new Map([['OTHER', otherEntry]]),
-      setIdentityMap,
+      changesFor,
     ]);
     const base = sendMock.getMockImplementation() as
       | ((name: string, ...args: unknown[]) => unknown)
@@ -3445,7 +3500,96 @@ describe('useImportReview', () => {
     await act(async () => {
       await view.result.current.apply();
     });
-    const written = setIdentityMap.mock.calls[0][0] as Map<string, unknown>;
+    const written = changesFor.mock.calls[0][0] as unknown as Map<
+      string,
+      unknown
+    >;
     expect(written.get('OTHER')).toEqual(otherEntry);
+  });
+
+  it('says when part of the import was saved before it failed', async () => {
+    sendMock.mockImplementation((async (name: string) => {
+      switch (name) {
+        case 'payees-get':
+          return PAYEES;
+        case 'accounts-get':
+          return ACCOUNTS;
+        case 'rules-get':
+          return RULES;
+        case 'get-categories':
+          return CATEGORIES;
+        case 'transactions-parse-file':
+          return PARSED;
+        case 'query':
+          return { data: [], dependencies: [] };
+        case 'transactions-import':
+          return { updatedPreview: [], added: [], updated: [], errors: [] };
+        case 'import-review-apply':
+          return {
+            added: [],
+            updated: [],
+            errors: [{ message: 'import blew up' }],
+            didChange: true,
+          };
+        default:
+          throw new Error(`unexpected send: ${name}`);
+      }
+    }) as never);
+
+    const { result, dispatch } = await renderReview();
+    let applied: boolean | undefined;
+    await act(async () => {
+      applied = await result.current.apply();
+    });
+
+    expect(applied).toBe(false);
+    expect(result.current.status).toBe('reviewing');
+    expect(result.current.error).toBe(
+      'Part of the import into Demo Checking was saved before it failed: import blew up. Press Ctrl+Z to take it back.',
+    );
+    expect(dispatch).not.toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'prefs/mergeSyncedPrefs' }),
+    );
+  });
+
+  it('shows the friendly wording for a split error returned by the server', async () => {
+    sendMock.mockImplementation((async (name: string) => {
+      switch (name) {
+        case 'payees-get':
+          return PAYEES;
+        case 'accounts-get':
+          return ACCOUNTS;
+        case 'rules-get':
+          return RULES;
+        case 'get-categories':
+          return CATEGORIES;
+        case 'transactions-parse-file':
+          return PARSED;
+        case 'query':
+          return { data: [], dependencies: [] };
+        case 'transactions-import':
+          return { updatedPreview: [], added: [], updated: [], errors: [] };
+        case 'import-review-apply':
+          return {
+            added: [],
+            updated: [],
+            errors: [
+              { message: 'SPLIT-004: legs do not sum', code: 'SPLIT-004' },
+            ],
+            didChange: false,
+          };
+        default:
+          throw new Error(`unexpected send: ${name}`);
+      }
+    }) as never);
+
+    const { result } = await renderReview();
+    await act(async () => {
+      await result.current.apply();
+    });
+
+    expect(result.current.error).toBe(
+      'The import into Demo Checking failed: The legs do not add up to the row amount',
+    );
   });
 });

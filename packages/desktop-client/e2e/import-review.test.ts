@@ -602,6 +602,84 @@ NEWFILEUID:NONE
     );
   });
 
+  test('a whole keyboard import is undone with one undo', async () => {
+    accountPage = await navigation.createAccount({
+      name: 'Keyboard Review One Undo',
+      offBudget: false,
+      balance: 0,
+    });
+    await accountPage.waitFor();
+
+    await enableKeyboardReview();
+    await importOfx();
+
+    const dialog = page.getByTestId('import-review-shell');
+    const rows = dialog.getByTestId('import-review-row');
+    await expect(rows).toHaveCount(3);
+
+    // Pick a payee the budget already has, so the import also saves a new
+    // vendor-map preference in the same call.
+    await page.keyboard.press('p');
+    const editor = dialog.getByTestId('import-review-editor');
+    await editor.getByTestId('import-review-editor-input').fill('Kroger');
+    await page.keyboard.press('Enter');
+    await expect(editor).not.toBeVisible();
+
+    await dialog.getByRole('button', { name: 'Import' }).click();
+    await expect(dialog).not.toBeVisible();
+    await expect(accountPage.transactionTableRow).toHaveCount(3);
+
+    await page.keyboard.press('ControlOrMeta+z');
+    await expect(accountPage.transactionTableRow).toHaveCount(0);
+  });
+
+  test('a reconciled match refuses an edit and says why', async () => {
+    accountPage = await navigation.createAccount({
+      name: 'Keyboard Review Reconciled',
+      offBudget: false,
+      balance: 0,
+    });
+    await accountPage.waitFor();
+
+    await enableKeyboardReview();
+    await importOfx();
+    let dialog = page.getByTestId('import-review-shell');
+    await dialog.getByRole('button', { name: 'Import' }).click();
+    await expect(dialog).not.toBeVisible();
+    await expect(accountPage.transactionTableRow).toHaveCount(3);
+
+    // Mark the first imported transaction reconciled.
+    const transactionId = await page.evaluate(async () => {
+      const { data } = await window.$query(
+        window
+          .$q('transactions')
+          .filter({ imported_id: 'DEMOFITID0001' })
+          .select('*'),
+      );
+      return (data as { id: string }[])[0].id;
+    });
+    await page.evaluate(async id => {
+      await window.$send('transactions-batch-update', {
+        updated: [{ id, reconciled: true }],
+      });
+    }, transactionId);
+
+    await importOfx();
+    dialog = page.getByTestId('import-review-shell');
+    const rows = dialog.getByTestId('import-review-row');
+    await expect(rows).toHaveCount(3);
+    await expect(rows.nth(0)).toHaveAttribute('data-focused', 'true');
+
+    await page.keyboard.press('e');
+    await expect(dialog.getByTestId('import-review-editor')).toHaveCount(0);
+    await expect(
+      dialog.getByText(
+        'This transaction is reconciled, so it cannot be changed here.',
+      ),
+    ).toBeVisible();
+    await expect(dialog.getByTestId('import-review-locked')).toBeVisible();
+  });
+
   test('a re-import keeps the edit the user made to an imported transaction', async () => {
     accountPage = await navigation.createAccount({
       name: 'Keyboard Review Reimport',

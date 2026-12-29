@@ -5,7 +5,7 @@
  * budget already holds, because Actual's import UPDATE path keeps the
  * existing value (`existing.payee || trans.payee`) and throws the user's
  * edit away. A row that is already in the budget is therefore updated
- * directly, through `transaction-update`, and the transaction's id is what
+ * directly, through `import-review-apply`, and the transaction's id is what
  * makes that possible.
  *
  * The obvious way to learn that is to ask the import preview, and the
@@ -170,7 +170,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  * one of them. An edit sent down the import's ordinary update path is
  * silently discarded (`existing.payee || trans.payee`), so the FIRST
  * edited row in file order is matched and applied directly, through
- * `transaction-update`. Every other row with that FITID keeps the ordinary
+ * `import-review-apply`. Every other row with that FITID keeps the ordinary
  * path. Rows the user did not edit are never matched here: a clean
  * re-import of the same file must not rewrite the budget.
  *

@@ -2,7 +2,7 @@ import { createElement } from 'react';
 import type { ReactNode } from 'react';
 import { Provider } from 'react-redux';
 
-import { act, renderHook, waitFor } from '@testing-library/react';
+import { renderHook } from '@testing-library/react';
 
 import { identityPrefKey, serializeIdentityEntry } from './ofx-identity-prefs';
 
@@ -10,8 +10,6 @@ vi.mock(
   '@actual-app/core/platform/client/connection',
   () => import('#mocks/connection'),
 );
-
-type Setup = Awaited<ReturnType<typeof setup>>;
 
 async function setup(initial: Record<string, string | null>) {
   // Match `prefsSlice.test.ts`: reset modules and import the slice AFTER
@@ -69,41 +67,27 @@ describe('useIdentityMap', () => {
     expect(view.result.current[0].get('BANK|ACC')?.accountId).toBe('a-1');
   });
 
-  it('writes only the changed key and clears a removed key with null', async () => {
+  it('computes only the changed key and clears a removed key with null', async () => {
     const a = entry();
     const b = entry('a-2');
-    const { view, saved }: Setup = await setup({
+    const { view } = await setup({
       [identityPrefKey('A')]: serializeIdentityEntry('A', a),
       [identityPrefKey('B')]: serializeIdentityEntry('B', b),
     });
 
     const changed = { ...b, updatedAt: '2026-02-01T00:00:00.000Z' };
-    await act(async () => {
-      view.result.current[1](
-        new Map([
-          ['A', a],
-          ['B', changed],
-        ]),
-      );
+    const changes = view.result.current[1](
+      new Map([
+        ['A', a],
+        ['B', changed],
+      ]),
+    );
+    expect(changes).toEqual({
+      [identityPrefKey('B')]: serializeIdentityEntry('B', changed),
     });
-    await waitFor(() =>
-      expect(saved[identityPrefKey('B')]).toBe(
-        serializeIdentityEntry('B', changed),
-      ),
-    );
-    await waitFor(() =>
-      expect(view.result.current[0].get('B')).toEqual(changed),
-    );
-    // A was unchanged: it must never be written.
-    expect(saved[identityPrefKey('A')]).toBe(serializeIdentityEntry('A', a));
 
-    // Removing an identity clears its key with `null`, which the server
-    // keeps as a tombstone row; the hook must read it back as absent.
-    await act(async () => {
-      view.result.current[1](new Map([['A', a]]));
-    });
-    await waitFor(() => expect(saved[identityPrefKey('B')]).toBeNull());
-    await waitFor(() => expect(view.result.current[0].has('B')).toBe(false));
-    expect([...view.result.current[0].keys()]).toEqual(['A']);
+    // Removing an identity clears its key with `null`.
+    const removed = view.result.current[1](new Map([['A', a]]));
+    expect(removed).toEqual({ [identityPrefKey('B')]: null });
   });
 });

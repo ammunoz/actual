@@ -523,6 +523,44 @@ describe('import-review-apply', () => {
     expect(legs.every(leg => leg.date === '2026-09-15')).toBe(true);
   });
 
+  it('does not create a payee twice when a failed import is retried', async () => {
+    await db.insertTransaction({
+      id: 'txn-edit',
+      account: ACCOUNT,
+      date: '2026-09-01',
+      amount: -2000,
+      payee: PAYEE,
+    });
+    const args = {
+      accountId: ACCOUNT,
+      updates: [
+        { update: { id: 'txn-edit' }, payeeNameToCreate: 'Earlier Payee' },
+      ],
+      splits: [],
+      prefs: {},
+    };
+    const row = {
+      account: ACCOUNT,
+      date: '2026-09-10',
+      imported_id: 'FITID-1',
+    };
+
+    const failed = await apply({
+      ...args,
+      transactions: [{ ...row, amount: -25.5 }],
+    });
+    expect(failed.errors).toHaveLength(1);
+
+    const retried = await apply({
+      ...args,
+      transactions: [{ ...row, amount: -2550 }],
+    });
+    expect(retried.errors).toEqual([]);
+    const payees = await alivePayeesNamed('Earlier Payee');
+    expect(payees).toHaveLength(1);
+    expect((await transactionById('txn-edit'))?.payee).toBe(payees[0].id);
+  });
+
   it('undoes the first import, whose preference did not exist before', async () => {
     const result = await apply({
       accountId: ACCOUNT,

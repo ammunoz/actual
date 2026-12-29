@@ -14,7 +14,6 @@ import { send } from '@actual-app/core/platform/client/connection';
 import {
   applyDecision,
   buildFuzzyCache,
-  buildSplitReconciliation,
   effectiveAmountCents,
   effectiveTransferAccountId,
   emptyVendorMap,
@@ -52,7 +51,7 @@ import type {
   ReviewPayee,
   ReviewRowInput,
   RowEvaluation,
-  SplitTransactionUpdate,
+  SplitErrorCode,
   TrustLevel,
   UnsavedWork,
   VendorMap,
@@ -64,8 +63,10 @@ import type {
   TransactionEntity,
 } from '@actual-app/core/types/models';
 import type { RuleEntity } from '@actual-app/core/types/models/rule';
+import type { SyncedPrefs } from '@actual-app/core/types/prefs';
 
 import { addNotification } from '#notifications/notificationsSlice';
+import { mergeSyncedPrefs } from '#prefs/prefsSlice';
 import { aqlQuery } from '#queries/aqlQuery';
 import { useDispatch } from '#redux';
 import { setNewTransactions } from '#transactions/transactionsSlice';
@@ -220,6 +221,15 @@ export type UseImportReviewOpts = {
  */
 /** No rule did anything to any row. */
 const EMPTY_EFFECTS: RuleEffects = new Map();
+
+const SPLIT_ERROR_CODES: readonly SplitErrorCode[] = [
+  'SPLIT-001',
+  'SPLIT-002',
+  'SPLIT-003',
+  'SPLIT-004',
+  'SPLIT-005',
+  'SPLIT-006',
+];
 
 export const EMPTY_SUMMARY: PreviewSummary = Object.freeze({
   total: 0,
@@ -723,8 +733,8 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
    */
   const ruleWriteRef = useRef(false);
 
-  const [vendorMapRaw, setVendorMapRaw] = useCustomSyncedPref(VENDOR_MAP_PREF);
-  const [identityMap, setIdentityMap] = useIdentityMap();
+  const [vendorMapRaw] = useCustomSyncedPref(VENDOR_MAP_PREF);
+  const [identityMap, identityChangesFor] = useIdentityMap();
   const identityMapRef = useRef(identityMap);
   useEffect(() => {
     identityMapRef.current = identityMap;
@@ -1732,125 +1742,21 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
   ]);
 
   /**
-   * Rewrite the legs of the splits that are already in the budget.
-   *
-   * The budget is asked for the transactions and their legs, because the
-   * review's legs are matched to the existing ones IN ORDER: a leg that
-   * is already there is updated rather than replaced, so anything the
-   * user put on it survives.
-   *
-   * The difference is sent as one batch, which is what upstream's own
-   * desktop UI sends when a split is edited.
+   * The vendor-map changes the user's payee choices earned, as pref values
+   * to save with the import. Nothing is written until the server succeeds.
    */
-  const reconcileSplits = useCallback(
-    async (
-      rows: readonly PreviewRow[],
-      matched: ReadonlyMap<string, string>,
-    ) => {
-      const parentIds = rows
-        .map(row => matched.get(rowKey(row)))
-        .filter((id): id is string => !!id);
-
-      if (parentIds.length === 0) return;
-
-      const { data } = await aqlQuery(
-        q('transactions')
-          .filter({ id: { $oneof: parentIds } })
-          .select('*')
-          // The legs are asked for GROUPED under their parent.
-          //
-          // Without the option, the query returns the transactions one by
-          // one and leaves the SPLIT PARENTS out entirely — a split is not
-          // a row of its own in that shape. So the review would find no
-          // parent, and the reconciliation would silently do nothing while
-          // the row was still held back from the import.
-          .options({ splits: 'grouped' }),
-      );
-      const transactions = (
-        Array.isArray(data) ? data : []
-      ) as TransactionEntity[];
-
-      const added: TransactionEntity[] = [];
-      const updated: SplitTransactionUpdate[] = [];
-      const deleted: { id: string }[] = [];
-      const liveCategoryIds = new Set(categories.map(c => c.id));
-
-      for (const row of rows) {
-        const parentId = matched.get(rowKey(row));
-        if (!parentId) continue;
-        const parent = transactions.find(
-          transaction => transaction.id === parentId,
-        );
-        if (!parent) continue;
-
-        // A matched split is written straight to the budget by the
-        // reconciliation below, bypassing the payload's split check. It
-        // must pass the SAME check here: the legs have to add up to the
-        // row's effective amount. (Rules never change a matched row —
-        // `ruleEffectsFor` skips matched keys — so there is no rule amount
-        // to consider.) Otherwise `buildSplitReconciliation` would
-        // silently rewrite the parent's amount to the legs' sum. This
-        // throws BEFORE any write, so the existing apply error path
-        // reports it and the user's edits stay in the review.
-        const legs = row.edits.splits ?? [];
-        const problem = validateMatchedSplit({
-          legs,
-          targetCents: effectiveAmountCents(row),
-          isTransfer: effectiveTransferAccountId(row) !== undefined,
-        });
-        if (problem) {
-          throw new SplitValidationError(
-            problem.code,
-            `${problem.code}: a matched split does not fit its row (${problem.message})`,
-          );
-        }
-
-        const reconciliation = buildSplitReconciliation({
-          parent,
-          children: legsOf(parent),
-          legs,
-          liveCategoryIds,
-          date: row.edits.date,
-          importedId: row.importedId,
-        });
-        added.push(...reconciliation.added);
-        updated.push(...reconciliation.updated);
-        deleted.push(...reconciliation.deleted);
-      }
-
-      if (added.length === 0 && updated.length === 0 && deleted.length === 0) {
-        return false;
-      }
-
-      await send('transactions-batch-update', {
-        added,
-        // The cast is here, and only here: a split's parent has no category
-        // of its own — the legs carry them — so the parent's category has to
-        // be CLEARED, and `null` is how the database says "no category". The
-        // column is nullable; the entity type does not say so.
-        updated: updated as Partial<TransactionEntity>[],
-        deleted,
-      });
-      return true;
-    },
-    [categories],
-  );
-
-  /**
-   * Write the vendor-map entries the user's payee choices earned.
-   *
-   * It happens AFTER the import succeeded, and never while the review is
-   * open: writing the preference re-parses the file, which would throw
-   * away the very decisions that produced the entries.
-   */
-  const writeVendorMap = useCallback(
-    (review: ImportPreviewState) => {
+  const buildVendorMapPrefs = useCallback(
+    (
+      review: ImportPreviewState,
+    ): {
+      prefs: Record<string, string | null>;
+      resolvedMapRaw: string | undefined;
+    } => {
       const choices = vendorChoices.current;
       if (choices.size === 0) {
         // Nothing was written, so the map did not change — and the rows
         // were resolved with the map as it was.
-        resolvedMapRawRef.current = vendorMapRawRef.current;
-        return;
+        return { prefs: {}, resolvedMapRaw: vendorMapRawRef.current };
       }
 
       // A row the user THREW AWAY says nothing about how the vendor
@@ -1864,28 +1770,23 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
 
       const now = new Date().toISOString();
       let map = readVendorMap(vendorMapRawRef.current) ?? emptyVendorMap(now);
-      for (const [rowKey, choice] of choices) {
-        if (dropped.has(rowKey)) continue;
+      for (const [key, choice] of choices) {
+        if (dropped.has(key)) continue;
         if (choice.raw.length === 0 || choice.payeeId.length === 0) continue;
         map = upsertVendorMapEntry(map, choice.raw, choice.payeeId, now);
       }
       const raw = JSON.stringify(map);
-      setVendorMapRaw(raw);
-      // The rows already say what the map now says: the map was written
-      // from the user's own choices, and those choices are in the rows.
-      // Resolving them again would be work for a review that is closing.
-      resolvedMapRawRef.current = raw;
+      return { prefs: { [VENDOR_MAP_PREF]: raw }, resolvedMapRaw: raw };
     },
-    [setVendorMapRaw],
+    [],
   );
 
-  // Remember which account this file's identities landed in. It is written
-  // only after a successful apply, beside the vendor map: a failed import
-  // must not teach the budget a false account, and a no-op apply should not
-  // inflate the history either (the caller guards both with `didChange`).
-  const writeIdentityMap = useCallback(() => {
+  // Remember which account this file's identities landed in. The changes
+  // ride with the import so a failed apply never teaches a false account and
+  // one undo takes the prefs back with everything else.
+  const buildIdentityPrefs = useCallback((): Record<string, string | null> => {
     const identities = ofxIdentitiesRef.current;
-    if (identities.length === 0) return;
+    if (identities.length === 0) return {};
     const nowIso = new Date().toISOString();
     const { updates, removed } = recordIdentityEntries(
       identityMapRef.current,
@@ -1909,9 +1810,8 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
     for (const identity of removed) next.delete(identity);
     // TTL/deleted-account evictions come back from `pruneIdentityMap` as
     // `prunedRemoved`; the pruned map contains only the survivors. The diff
-    // between them is applied by `setIdentityMap`, which clears the keys of
-    // every identity we no longer want — so both removal paths end up in
-    // the same write, and no identity that was kept is touched.
+    // against synced prefs clears the keys of every identity we no longer
+    // want, so both removal paths end up in the same write.
     const { kept: pruned, removed: prunedRemoved } = pruneIdentityMap(
       next,
       liveAccountIds,
@@ -1921,8 +1821,8 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
     for (const identity of [...removed, ...prunedRemoved]) {
       final.delete(identity);
     }
-    setIdentityMap(final);
-  }, [accountId, accounts, setIdentityMap]);
+    return identityChangesFor(final);
+  }, [accountId, accounts, identityChangesFor]);
 
   /**
    * Record the state as it is NOW, so the change that follows can be
@@ -2438,8 +2338,10 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
 
     let didChange = false;
     // Declared outside the `try`: the success path after the `finally`
-    // writes the maps from the state the user actually reviewed.
+    // merges the prefs and resolves the map from the state that was applied.
     let liveState: ImportPreviewState;
+    let livePrefs: Record<string, string | null> = {};
+    let liveResolvedMapRaw: string | undefined;
     // A successful apply that changed the budget navigates away. The
     // reentrancy guard must STAY latched in that case: a second Ctrl+S in
     // the gap before the navigation would re-run apply on the same state
@@ -2483,7 +2385,10 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
       // synchronously, so the payload, the split reconciliation and the
       // maps written on success all describe what the user actually saw.
       const currentState = stateRef.current;
-      if (!currentState) return false;
+      if (!currentState) {
+        setStatus('reviewing');
+        return false;
+      }
       liveState = currentState;
 
       const livePayeeNames = new Set(
@@ -2628,169 +2533,118 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
 
       // ---- Phase 2: write -------------------------------------------
       //
-      // The splits that are already in the budget are reconciled FIRST,
-      // so the legs are in place before anything else is written.
-      if (splitRows.length > 0) {
-        // Whether anything was written is what the review reports, so the
-        // reconciliation says so rather than the review assuming it.
-        didChange =
-          (await reconcileSplits(splitRows, effectiveMatched)) || didChange;
-      }
+      // Matched splits are validated here first, the same way the split
+      // pane checks them, so a bad split is reported before the server
+      // call with the wording the user already knows.
+      const splits = splitRows.flatMap(row => {
+        const parentId = effectiveMatched.get(rowKey(row));
+        if (parentId === undefined) return [];
+        const legs = [...(row.edits.splits ?? [])];
+        const targetCents = effectiveAmountCents(row);
+        const isTransfer = effectiveTransferAccountId(row) !== undefined;
+        const problem = validateMatchedSplit({ legs, targetCents, isTransfer });
+        if (problem) {
+          throw new SplitValidationError(
+            problem.code,
+            `${problem.code}: a matched split does not fit its row (${problem.message})`,
+          );
+        }
+        return [
+          {
+            parentId,
+            legs,
+            targetCents,
+            isTransfer,
+            date: row.edits.date,
+            importedId: row.importedId,
+          },
+        ];
+      });
 
-      // A payee the user named that no existing payee matches has to be
-      // created before the update can point at it: `transaction-update`
-      // cannot create a payee from a name, because `payee_name` is not a
-      // column on the transaction.
-      //
-      // The payees are created ONCE, before the import runs, and the
-      // names are collected across the updates. `payee-create` does NOT
-      // dedupe by name — it always inserts — so a payee that both an
-      // update and the import need would otherwise be created twice, and
-      // an import that creates the same payee would leave a duplicate
-      // behind.
-      const createdPayeeIds = new Map<string, string>();
-      const namesToCreate = new Set<string>();
-      for (const { payeeNameToCreate } of updates) {
-        if (payeeNameToCreate !== undefined) {
-          namesToCreate.add(payeeNameToCreate);
-        }
-      }
-      for (const name of namesToCreate) {
-        const created = await send('payee-create', { name });
-        if (typeof created === 'string') {
-          createdPayeeIds.set(name, created);
-        }
-      }
+      const updateArgs = updates.map(({ update, payeeNameToCreate }) => ({
+        update,
+        ...(payeeNameToCreate !== undefined && { payeeNameToCreate }),
+      }));
 
-      // The updates.
-      for (const { update, payeeNameToCreate } of updates) {
-        if (payeeNameToCreate !== undefined) {
-          const payeeId = createdPayeeIds.get(payeeNameToCreate);
-          if (!payeeId) {
-            // The payee could not be created, so the update would go
-            // through WITHOUT the payee the user chose - the edit would
-            // be silently dropped while the apply reported success.
-            // Better to say so.
-            setStatus('reviewing');
-            setError(t('The payee could not be created'));
-            return false;
-          }
-          update.payee = payeeId;
-        }
-        // Only the changed fields are sent, so this is a partial update.
-        await send(
-          'transaction-update',
-          update as unknown as TransactionEntity,
-        );
-        didChange = true;
-      }
-
-      if (payload.length === 0) {
-        // Every row was updated in place. The updates above were written,
-        // so this is a SUCCESS, not a failure with nothing to do.
-        setStatus('reviewing');
-        if (didChange) {
-          writeVendorMap(liveState);
-          writeIdentityMap();
-          warnAboutDuplicates();
-          // The work is in the budget now, so there is nothing left to
-          // pick up later.
-          clearFromStore();
-          // The page is about to navigate away: keep the guard latched so
-          // a second Ctrl+S in the gap cannot import the same rows again.
-          latched = true;
-          onImported?.(true);
-          return true;
-        }
+      if (
+        updateArgs.length === 0 &&
+        splits.length === 0 &&
+        payload.length === 0
+      ) {
         // Every row was dropped or held back, so there was nothing to
         // write. Saying so is the difference between "the import failed"
         // and "the import did nothing because you asked for nothing".
+        setStatus('reviewing');
         setError(t('There is nothing to import'));
         return false;
       }
 
-      // The import.
-      //
-      // The updates above are already written by the time the import runs,
-      // so the two are not atomic: if the import fails, the updates stay.
-      // That is deliberate — the updates are the user's explicit edits and
-      // re-sending them would be a no-op — but it is worth knowing.
+      const vendor = buildVendorMapPrefs(liveState);
+      const prefs = { ...vendor.prefs, ...buildIdentityPrefs() };
+      livePrefs = prefs;
+      liveResolvedMapRaw = vendor.resolvedMapRaw;
       const accountName =
         accounts.find(account => account.id === accountId)?.name ?? accountId;
-      let importErrors: { message: string }[] | undefined;
-      let added: string[] = [];
-      let updated: string[] = [];
+
+      let result: {
+        added: string[];
+        updated: string[];
+        errors: { message: string; code?: string }[];
+        didChange: boolean;
+      };
       try {
-        const result = await send('transactions-import', {
+        result = await send('import-review-apply', {
           accountId,
-          // The cast is here, and only here, because upstream types a
-          // split leg's `category` as `string | undefined` while its
-          // runtime accepts `null` — and the difference is load-bearing:
-          // upstream's `makeChild` decides inherit-vs-override with
-          // `"category" in data`, so a leg WITHOUT the key inherits the
-          // parent's category. `null` says "no category" outright.
-          //
-          // Widening the call instead would push the same problem into
-          // every caller of `transactions-import`.
+          updates: updateArgs,
+          splits,
           transactions: payload as ImportTransactionEntity[],
-          isPreview: false,
+          prefs,
         });
-        importErrors = result.errors;
-        added = result.added ?? [];
-        updated = result.updated ?? [];
       } catch (err) {
         setStatus('reviewing');
-        // The updates above were already written, so the message says
-        // which half failed: the user has to know that their edits are
-        // in the budget even though the import did not go through.
         setError(
-          didChange
-            ? t(
-                'The edits were saved, but the import into {{account}} failed: {{message}}',
-                {
-                  account: accountName,
-                  message: err instanceof Error ? err.message : String(err),
-                },
-              )
-            : t('The import into {{account}} failed: {{message}}', {
-                account: accountName,
-                message: err instanceof Error ? err.message : String(err),
-              }),
+          t('The import into {{account}} failed: {{message}}', {
+            account: accountName,
+            message: err instanceof Error ? err.message : String(err),
+          }),
         );
         return false;
       }
+
+      const added = result.added ?? [];
+      const updated = result.updated ?? [];
+      const errors = result.errors ?? [];
+
       // The rows that landed are MARKED, so the budget says which
       // transactions the import just brought in and which ones it
-      // matched. Upstream's own import does the same, and its new rows
-      // render bold.
-      //
-      // The mark goes on BEFORE the errors are read: an import can land
-      // some rows and refuse others, and the rows that DID land are in
-      // the budget whether or not the review likes the rest.
-      //
-      // The action is the REDUX one, not a local setter: the transaction
-      // table keeps its own state under the same name.
-      dispatch(
-        setNewTransactions({
-          newTransactions: added,
-          matchedTransactions: updated,
-        }),
-      );
+      // matched. The mark goes on before the errors are read: some rows
+      // may have landed while others were refused.
+      if (added.length > 0 || updated.length > 0 || payload.length > 0) {
+        dispatch(
+          setNewTransactions({
+            newTransactions: added,
+            matchedTransactions: updated,
+          }),
+        );
+      }
 
-      if (importErrors && importErrors.length > 0) {
+      if (errors.length > 0) {
         setStatus('reviewing');
-        // The edits above are already written, so the message says so:
-        // the user has to know that their edits are in the budget even
-        // though the import did not go through.
+        const first = errors[0];
+        const code = first.code as SplitErrorCode | undefined;
+        const message =
+          code !== undefined && SPLIT_ERROR_CODES.includes(code)
+            ? splitErrorMessage(code, t)
+            : first.message;
         setError(
-          didChange
+          result.didChange
             ? t(
-                'The edits were saved, but the import into {{account}} failed: {{message}}',
-                { account: accountName, message: importErrors[0].message },
+                'Part of the import into {{account}} was saved before it failed: {{message}}. Press Ctrl+Z to take it back.',
+                { account: accountName, message },
               )
             : t('The import into {{account}} failed: {{message}}', {
                 account: accountName,
-                message: importErrors[0].message,
+                message,
               }),
         );
         return false;
@@ -2799,7 +2653,7 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
       // Whether anything actually changed, from what the server reports
       // — not from the absence of errors. A payload of only dropped rows
       // imports nothing.
-      didChange = didChange || added.length > 0 || updated.length > 0;
+      didChange = result.didChange || added.length > 0 || updated.length > 0;
       // The success path below navigates away. Latch the guard here so the
       // `finally` keeps it set: a second Ctrl+S in the gap would import the
       // same rows twice.
@@ -2829,15 +2683,17 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
 
     setStatus('reviewing');
     if (didChange) {
-      // The import went through and changed something, so the payee
-      // choices the user made were USED, and they are worth remembering.
-      //
-      // The map is written HERE and not while the review is open: writing
-      // the preference re-parses the file and throws away the very
-      // decisions that produced the entries.
-      writeVendorMap(liveState);
-      writeIdentityMap();
+      // The prefs were saved in the same undone server call. Merging them
+      // into the client avoids a separate save that would become its own
+      // undo step.
+      if (Object.keys(livePrefs).length > 0) {
+        dispatch(mergeSyncedPrefs(livePrefs as Partial<SyncedPrefs>));
+      }
+      resolvedMapRawRef.current = liveResolvedMapRaw;
       warnAboutDuplicates();
+      // The work is in the budget now, so there is nothing left to pick up
+      // later.
+      clearFromStore();
       onImported?.(true);
       return true;
     }
@@ -2851,16 +2707,15 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
   }, [
     accountId,
     accounts,
+    buildIdentityPrefs,
+    buildVendorMapPrefs,
     categories,
     clearFromStore,
     dispatch,
     matchedTransactionIds,
-    reconcileSplits,
     payees,
     onImported,
     t,
-    writeVendorMap,
-    writeIdentityMap,
   ]);
 
   /**

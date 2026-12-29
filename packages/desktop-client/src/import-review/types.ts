@@ -131,15 +131,12 @@ export type ImportReviewTransaction = {
 /**
  * A direct update to a transaction that already exists in the budget.
  *
- * Sent through `transaction-update` rather than `transactions-import`,
+ * Sent through `import-review-apply` rather than `transactions-import`,
  * because Actual's import UPDATE path prefers the existing value
  * (`existing.payee || trans.payee`) and would discard the user's edit.
  *
- * `transaction-update` takes a `TransactionEntity`, but the server only
- * reads `id`, `account`, `payee`, `category`, `amount`, `date`, `notes`
- * and `imported_id` from it. Only the fields the user changed are sent;
- * the account is always sent because the server needs it to clear
- * off-budget categories.
+ * Only the fields the user changed are sent. The account is always sent,
+ * because the server needs it to clear off-budget categories.
  */
 export type ImportReviewUpdate = {
   /** The transaction to update. */

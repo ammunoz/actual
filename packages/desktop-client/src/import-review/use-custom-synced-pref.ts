@@ -37,36 +37,6 @@ import { diffIdentityPrefs, readIdentityPrefs } from './ofx-identity-prefs';
 export type CustomSyncedPrefKey = string & {};
 
 /**
- * A cleared synced-pref value.
- *
- * The CRDT serializes `null` as a tombstone (`serializeValue` in
- * `loot-core/src/server/sync/serialization.ts`) and `preferences/get` then
- * returns that key with a `null` value. Readers must treat it as absent.
- * `undefined` is NOT serializable and must never be sent here.
- */
-export type CustomSyncedPrefValue = string | null;
-
-/**
- * Write one or more custom synced prefs in a single batch, optionally
- * clearing keys by passing `null`. The rejection is caught and logged: the
- * thunk is dispatched with `void` only after a `.catch` is attached, so a
- * failed write is never an unhandled rejection.
- */
-export function useSaveCustomSyncedPrefs() {
-  const dispatch = useDispatch();
-  return useCallback(
-    (prefs: Record<string, CustomSyncedPrefValue>) => {
-      void Promise.resolve(
-        dispatch(saveSyncedPrefs({ prefs: prefs as Partial<SyncedPrefs> })),
-      ).catch(err => {
-        console.error('Failed to save custom synced preferences:', err);
-      });
-    },
-    [dispatch],
-  );
-}
-
-/**
  * Read and write one synced preference whose key is ours.
  *
  * The key is not constrained by upstream's union, but the VALUE type still
@@ -112,17 +82,17 @@ export function useCustomSyncedPref(
 }
 
 /**
- * All OFX identity entries, merged from the per-identity synced prefs.
+ * All OFX identity entries, merged from the per-identity synced prefs, plus
+ * the pref changes needed to turn them into any other set.
  *
  * `preferences/get` loads the whole `preferences` table into
  * `state.prefs.synced`, so every identity pref is available client-side and
  * the keys can be enumerated by prefix. No server API change is needed.
  *
- * The setter accepts the full set of desired entries and diffs it against
- * the current synced prefs: only the keys whose entry actually changed are
- * written, and identities that disappeared have their key cleared (`null`).
- * This is what keeps two devices from clobbering each other's unrelated
- * entries.
+ * The diff accepts the full set of desired entries: only the keys whose
+ * entry actually changed are returned, and identities that disappeared have
+ * their key cleared (`null`). This is what keeps two devices from clobbering
+ * each other's unrelated entries.
  *
  * The 200-entry cap is soft: it is enforced by the device that writes, but
  * two devices applying concurrent writes can briefly exceed it or resurrect
@@ -131,23 +101,20 @@ export function useCustomSyncedPref(
  */
 export function useIdentityMap(): [
   ReadonlyMap<string, IdentityEntry>,
-  (next: ReadonlyMap<string, IdentityEntry>) => void,
+  (next: ReadonlyMap<string, IdentityEntry>) => Record<string, string | null>,
 ] {
   const synced = useSelector(
     (state): Record<string, string | null | undefined> =>
       state.prefs.synced as Record<string, string | null | undefined>,
   );
-  const save = useSaveCustomSyncedPrefs();
 
   const current = readIdentityPrefs(synced);
 
-  const setIdentityMap = useCallback(
-    (next: ReadonlyMap<string, IdentityEntry>) => {
-      const changes = diffIdentityPrefs(synced, next);
-      if (Object.keys(changes).length > 0) save(changes);
-    },
-    [synced, save],
+  const changesFor = useCallback(
+    (next: ReadonlyMap<string, IdentityEntry>) =>
+      diffIdentityPrefs(synced, next),
+    [synced],
   );
 
-  return [current, setIdentityMap];
+  return [current, changesFor];
 }

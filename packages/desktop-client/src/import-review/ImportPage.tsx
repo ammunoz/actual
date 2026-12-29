@@ -4059,8 +4059,9 @@ export function ImportPage({
               // this wrapper existed, so keep their spacing.
               gap: 12,
               // An idle pane is not a flex item: an empty one would add
-              // a gap and make the whole layout taller for nothing.
-              display: pane === null ? 'none' : undefined,
+              // a gap and make the whole layout taller for nothing. A notice
+              // lives in here too, so it must stay visible on its own.
+              display: pane === null && notice === null ? 'none' : undefined,
             }}
           >
             {pane?.kind === 'editor' && focused ? (
