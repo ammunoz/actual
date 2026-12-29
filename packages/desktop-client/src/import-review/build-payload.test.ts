@@ -350,17 +350,15 @@ describe('the update path of a transfer', () => {
     expect(updates[0].update.payee).toBe('p-transfer');
   });
 
-  it('leaves the FITID of the transaction it updates alone', () => {
-    // The transaction already carries the FITID the row matched on — the
-    // review found it BY that FITID — so writing it again would change
-    // nothing.
-    //
-    // And a row that matched through the import preview, rather than
-    // through its FITID, may well point at a transaction with a DIFFERENT
-    // FITID: writing the row's FITID over it would take the other
-    // transaction's dedup key away, and the next import of THAT file
-    // would add it a second time. The review does not touch it.
+  it('carries the row bank id so the next import recognises the transaction', () => {
     const state = buildTransferState({ memo: 'a note' });
+    const { updates } = buildUpdatePayload(state, opts);
+    expect(updates).toHaveLength(1);
+    expect(updates[0].update.imported_id).toBe('fit-1');
+  });
+
+  it('sends no imported_id when the row has none', () => {
+    const state = buildTransferState({ memo: 'a note' }, { importedId: '' });
     const { updates } = buildUpdatePayload(state, opts);
     expect(updates).toHaveLength(1);
     expect(updates[0].update).not.toHaveProperty('imported_id');
@@ -1324,7 +1322,7 @@ describe('buildUpdatePayload', () => {
     expect(updates[0].update.notes).toBe('a note');
   });
 
-  it('always carries the amount and date, because the handler takes a whole transaction', () => {
+  it('sends no amount or date on a memo-only edit', () => {
     const state = buildEditedState({ memo: 'a note' });
     const { updates } = buildUpdatePayload(state, {
       accountId: 'a-1',
@@ -1333,15 +1331,12 @@ describe('buildUpdatePayload', () => {
       categories: CATEGORIES,
       editedRowKeys: new Set(['row-0']),
     });
-    expect(updates[0].update.amount).toBe(-2500);
-    expect(updates[0].update.date).toBe('2026-09-07');
+    expect(updates).toHaveLength(1);
+    expect(updates[0].update).not.toHaveProperty('amount');
+    expect(updates[0].update).not.toHaveProperty('date');
   });
 
   it('sends an update when the ONLY change is the amount', () => {
-    // The amount and the date are always on the update, because
-    // `transaction-update` takes a whole transaction. Comparing the
-    // update's own keys would make this row look unchanged and drop the
-    // edit.
     const state = buildEditedState({ amountCents: -3000 });
     const { updates } = buildUpdatePayload(state, {
       accountId: 'a-1',
@@ -1352,6 +1347,7 @@ describe('buildUpdatePayload', () => {
     });
     expect(updates).toHaveLength(1);
     expect(updates[0].update.amount).toBe(-3000);
+    expect(updates[0].update).not.toHaveProperty('date');
   });
 
   it('sends an update when the ONLY change is the date', () => {
@@ -1365,9 +1361,10 @@ describe('buildUpdatePayload', () => {
     });
     expect(updates).toHaveLength(1);
     expect(updates[0].update.date).toBe('2026-09-09');
+    expect(updates[0].update).not.toHaveProperty('amount');
   });
 
-  it('does NOT send an update when the edit equals the original value', () => {
+  it('sends the amount when the edit is set back to the file value', () => {
     const state = buildEditedState({ amountCents: -2500 });
     const { updates } = buildUpdatePayload(state, {
       accountId: 'a-1',
@@ -1376,7 +1373,78 @@ describe('buildUpdatePayload', () => {
       categories: CATEGORIES,
       editedRowKeys: new Set(['row-0']),
     });
+    expect(updates).toHaveLength(1);
+    expect(updates[0].update.amount).toBe(-2500);
+  });
+
+  it('sends the date when the edit is set back to the file value', () => {
+    const state = buildEditedState({ date: '2026-09-07' });
+    const { updates } = buildUpdatePayload(state, {
+      accountId: 'a-1',
+      matchedTransactionIds: MATCHED,
+      payees: PAYEES,
+      categories: CATEGORIES,
+      editedRowKeys: new Set(['row-0']),
+    });
+    expect(updates).toHaveLength(1);
+    expect(updates[0].update.date).toBe('2026-09-07');
+  });
+
+  it('clears the category when the user cleared it', () => {
+    const state = buildEditedState({ categoryId: '' });
+    const { updates } = buildUpdatePayload(state, {
+      accountId: 'a-1',
+      matchedTransactionIds: MATCHED,
+      payees: PAYEES,
+      categories: CATEGORIES,
+      editedRowKeys: new Set(['row-0']),
+    });
+    expect(updates).toHaveLength(1);
+    expect(updates[0].update.category).toBeNull();
+  });
+
+  it('sends no update when a split row clears its category', () => {
+    const state = buildEditedState({
+      categoryId: '',
+      splits: [{ amountCents: -2500, categoryId: 'c-groceries' }],
+    });
+    const { updates } = buildUpdatePayload(state, {
+      accountId: 'a-1',
+      matchedTransactionIds: MATCHED,
+      payees: PAYEES,
+      categories: CATEGORIES,
+      editedRowKeys: new Set(['row-0']),
+    });
     expect(updates).toEqual([]);
+  });
+
+  it('sends imported_id when the row carries one', () => {
+    const state = buildEditedState({ memo: 'a note' });
+    const { updates } = buildUpdatePayload(state, {
+      accountId: 'a-1',
+      matchedTransactionIds: MATCHED,
+      payees: PAYEES,
+      categories: CATEGORIES,
+      editedRowKeys: new Set(['row-0']),
+    });
+    expect(updates[0].update.imported_id).toBe('fit-1');
+  });
+
+  it('sends no imported_id when the row has an empty one', () => {
+    const state = buildEditedState({ memo: 'a note' });
+    const noId = {
+      ...state,
+      rows: state.rows.map(row => ({ ...row, importedId: '' })),
+    };
+    const { updates } = buildUpdatePayload(noId, {
+      accountId: 'a-1',
+      matchedTransactionIds: MATCHED,
+      payees: PAYEES,
+      categories: CATEGORIES,
+      editedRowKeys: new Set(['row-0']),
+    });
+    expect(updates).toHaveLength(1);
+    expect(updates[0].update).not.toHaveProperty('imported_id');
   });
 
   it('reports the payee to create when the user named a new one', () => {

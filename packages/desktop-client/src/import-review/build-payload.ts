@@ -628,10 +628,10 @@ export type PendingUpdate = {
  * through `transaction-update`, using the transaction id the import preview
  * reported.
  *
- * Only the fields the user actually changed are sent. The amount and the
- * date are always included because `transaction-update` takes a whole
- * transaction, but a row whose ONLY change is the amount still has to be
- * sent — comparing the update's own keys would drop it.
+ * Only the fields the user actually changed are sent. An edit being present
+ * is intent: an amount or date edit is sent even when it equals the file's
+ * value. When the row carries a bank id it is sent too, so the next import
+ * still recognises the transaction.
  *
  * A row the gate holds back is not updated either: an update would write
  * the row the trust level is refusing to import, which would put it in the
@@ -679,14 +679,16 @@ export function buildUpdatePayload(
       duplicateBypassAllowed(row, evaluation, state.trustLevel);
     if (!evaluation.willImport && !duplicateAllowed) continue;
 
-    // What the user actually changed, compared against the original row.
+    // An edit being present is intent: the editors only store one when the
+    // user changed the field, and an amount or date set back to the file's
+    // value is still the user's choice.
+    //
     // Each edit is read into a local so the type narrows, rather than
     // being re-read with a cast.
     const editedAmount = row.edits.amountCents;
-    const amountChanged =
-      editedAmount !== undefined && editedAmount !== row.amountCents;
+    const amountChanged = editedAmount !== undefined;
     const editedDate = row.edits.date;
-    const dateChanged = editedDate !== undefined && editedDate !== row.date;
+    const dateChanged = editedDate !== undefined;
     const editedPayee = row.edits.payeeCanonical;
     const payeeChanged = editedPayee !== undefined;
     // The transfer the user chose, compared against what the resolver
@@ -705,9 +707,12 @@ export function buildUpdatePayload(
     const memoChanged = editedMemo !== undefined;
 
     // A category the user chose that no longer exists cannot be applied.
-    // If that was the only change, there is nothing to write.
+    // If that was the only change, there is nothing to write. An empty
+    // string is the user clearing the category.
     const liveCategoryId =
-      editedCategory !== undefined && liveCategoryIds.has(editedCategory)
+      editedCategory !== undefined &&
+      editedCategory !== '' &&
+      liveCategoryIds.has(editedCategory)
         ? editedCategory
         : undefined;
 
@@ -718,22 +723,31 @@ export function buildUpdatePayload(
     // update path, and a category-only edit on a split is not a change at
     // all (there is nothing else to send).
     const isSplit = isSplitRow(row.edits);
+    const categoryCleared = editedCategory === '' && !isSplit;
 
     const hasChange =
       amountChanged ||
       dateChanged ||
       payeeChanged ||
       transferChanged ||
-      (liveCategoryId !== undefined && !isSplit) ||
+      (!isSplit && liveCategoryId !== undefined) ||
+      categoryCleared ||
       memoChanged;
     if (!hasChange) continue;
 
     const update: ImportReviewUpdate = {
       id: transactionId,
       account: opts.accountId,
-      amount: effectiveAmountCents(row),
-      date: editedDate ?? row.date,
     };
+    if (amountChanged) {
+      update.amount = effectiveAmountCents(row);
+    }
+    if (dateChanged) {
+      update.date = editedDate;
+    }
+    if (row.importedId) {
+      update.imported_id = row.importedId;
+    }
 
     let payeeNameToCreate: string | undefined;
 
@@ -787,7 +801,9 @@ export function buildUpdatePayload(
       update.payee = null;
     }
 
-    if (liveCategoryId !== undefined && !isSplit) {
+    if (categoryCleared) {
+      update.category = null;
+    } else if (liveCategoryId !== undefined && !isSplit) {
       update.category = liveCategoryId;
     }
 

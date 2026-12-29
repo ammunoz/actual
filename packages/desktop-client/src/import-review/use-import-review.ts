@@ -2643,7 +2643,11 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
           }
           update.payee = payeeId;
         }
-        await send('transaction-update', update);
+        // Only the changed fields are sent, so this is a partial update.
+        await send(
+          'transaction-update',
+          update as unknown as TransactionEntity,
+        );
         didChange = true;
       }
 

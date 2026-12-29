@@ -136,19 +136,20 @@ export type ImportReviewTransaction = {
  * (`existing.payee || trans.payee`) and would discard the user's edit.
  *
  * `transaction-update` takes a `TransactionEntity`, but the server only
- * reads `id`, `payee`, `category`, `amount`, `date` and `notes` from it,
- * so the remaining fields are sent as the transaction already had them:
- * the account, and the amount and date the user did NOT change.
+ * reads `id`, `account`, `payee`, `category`, `amount`, `date`, `notes`
+ * and `imported_id` from it. Only the fields the user changed are sent;
+ * the account is always sent because the server needs it to clear
+ * off-budget categories.
  */
 export type ImportReviewUpdate = {
   /** The transaction to update. */
   id: string;
   /** The account the transaction belongs to. */
   account: string;
-  /** The amount, in integer cents. */
-  amount: number;
-  /** The date, `YYYY-MM-DD`. */
-  date: string;
+  /** The new amount, in integer cents, when the user changed it. */
+  amount?: number;
+  /** The new date, `YYYY-MM-DD`, when the user changed it. */
+  date?: string;
   /**
    * The payee id, or `null` to CLEAR the payee.
    *
@@ -157,8 +158,11 @@ export type ImportReviewUpdate = {
    * would keep the row a transfer.
    */
   payee?: string | null;
-  category?: string;
+  /** The new category id, or `null` to CLEAR the category. */
+  category?: string | null;
   notes?: string;
+  /** The bank's dedup key, so the next import recognises the transaction. */
+  imported_id?: string;
 };
 
 /**
