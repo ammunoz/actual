@@ -135,3 +135,14 @@ export {
   VENDOR_MAP_MIN_SUPPORTED_V,
 } from './vendor-map/types';
 export type { VendorMapErrorCode } from './vendor-map/types';
+
+export {
+  buildSplitReconciliation,
+  legsOf,
+  liveLegCategory,
+  validateMatchedSplit,
+} from './split-reconcile';
+export type {
+  SplitReconciliation,
+  SplitTransactionUpdate,
+} from './split-reconcile';

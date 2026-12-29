@@ -43,6 +43,7 @@ import {
   effectiveAmountCents,
   evaluateRow,
   isSplitRow,
+  liveLegCategory,
   normalizePayeeName,
   outcomeFor,
   rowKey,
@@ -62,7 +63,6 @@ import {
   isRuledTransfer,
 } from './rule-effects';
 import type { RuleEffects } from './rule-effects';
-import { liveLegCategory } from './split-reconcile';
 import type {
   ImportReviewTransaction,
   ImportReviewUpdate,

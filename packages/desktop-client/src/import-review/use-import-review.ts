@@ -14,6 +14,7 @@ import { send } from '@actual-app/core/platform/client/connection';
 import {
   applyDecision,
   buildFuzzyCache,
+  buildSplitReconciliation,
   effectiveAmountCents,
   effectiveTransferAccountId,
   emptyVendorMap,
@@ -24,6 +25,7 @@ import {
   flagFor,
   isSplitRow,
   isUsableDate,
+  legsOf,
   normalizePayeeName,
   rebuildPreviewState,
   rowKey,
@@ -33,6 +35,7 @@ import {
   unsavedWork,
   updateEdits,
   upsertVendorMapEntry,
+  validateMatchedSplit,
   validateVendorMap,
   withTrustLevel,
 } from '@actual-app/core/server/transactions/import/review/index';
@@ -49,6 +52,7 @@ import type {
   ReviewPayee,
   ReviewRowInput,
   RowEvaluation,
+  SplitTransactionUpdate,
   TrustLevel,
   UnsavedWork,
   VendorMap,
@@ -99,12 +103,6 @@ import {
 } from './session';
 import type { ImportReviewSession } from './session';
 import { splitErrorMessage } from './split-error-labels';
-import {
-  buildSplitReconciliation,
-  legsOf,
-  validateMatchedSplit,
-} from './split-reconcile';
-import type { SplitTransactionUpdate } from './split-reconcile';
 import { transferErrorMessage } from './transfer-error-labels';
 import { toPayeeRefs, VENDOR_MAP_PREF } from './types';
 import { useCustomSyncedPref, useIdentityMap } from './use-custom-synced-pref';

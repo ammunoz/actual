@@ -21,13 +21,14 @@
  * leg that is gone is deleted.
  */
 
+import { makeChild } from '#shared/transactions';
+import type { TransactionEntity } from '#types/models';
+
 import {
   SplitValidationError,
   validateSplit,
-} from '@actual-app/core/server/transactions/import/review/index';
-import type { PreviewSplitLeg } from '@actual-app/core/server/transactions/import/review/index';
-import { makeChild } from '@actual-app/core/shared/transactions';
-import type { TransactionEntity } from '@actual-app/core/types/models';
+} from './preview/split-primitives';
+import type { PreviewSplitLeg } from './preview/split-primitives';
 
 /**
  * A transaction that has to change.
