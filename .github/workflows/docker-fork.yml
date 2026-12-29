@@ -1,6 +1,8 @@
 name: Build Fork Docker Image
 
-# Publishes the sync-server image for this fork's `main` branch.
+# Publishes the sync-server image for this fork's `main` branch, once both
+# `Test` and `E2E Tests` have passed on the commit. A manual run publishes
+# without waiting for them.
 #
 # This is fork-local rather than a patch to upstream's docker-nightly.yml:
 #   - upstream's only triggers on `master` and only runs on organization-owned
@@ -21,37 +23,96 @@ name: Build Fork Docker Image
 # Last synced against upstream's docker-nightly.yml at v26.11.0.
 
 on:
-  push:
-    branches:
-      - main
+  # Runs with a write token, so the gate only lets through this repository's
+  # own pushes to `main`, never a pull request.
+  workflow_run: # zizmor: ignore[dangerous-triggers]
+    workflows: ['Test', 'E2E Tests']
+    types: [completed]
+    branches: [main]
   workflow_dispatch:
-
-concurrency:
-  group: docker-fork-build
-  cancel-in-progress: true
 
 permissions:
   contents: read
-  packages: write
 
 env:
   IMAGES: |
     ghcr.io/${{ github.repository_owner }}/actual-server
 
-  # Produces:
-  # - actual-server:latest       (moving tag for the branch head)
-  # - actual-server:sha-abc1234  (immutable tag per commit)
-  TAGS: |
-    type=sha
-
 jobs:
+  gate:
+    name: Check that the commit passed
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      publish: ${{ steps.check.outputs.publish }}
+      sha: ${{ steps.check.outputs.sha }}
+    steps:
+      - name: Check both workflows on this commit
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # There is no checkout for `gh` to read the repository from.
+          GH_REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+        run: |
+          publish() {
+            echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+            echo "publish=$1" >> "$GITHUB_OUTPUT"
+            echo "$2"
+            exit 0
+          }
+
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            publish true "Manual run: publishing $SHA."
+          fi
+
+          for workflow in check.yml e2e-test.yml; do
+            conclusion=$(gh api "repos/$GH_REPO/actions/workflows/$workflow/runs?head_sha=$SHA&branch=main&event=push&per_page=1" \
+              --jq '.workflow_runs[0].conclusion // "pending"')
+            if [ "$conclusion" != "success" ]; then
+              publish false "$workflow is $conclusion on $SHA: not publishing."
+            fi
+          done
+
+          # A slow run of an older commit must not move `latest` backwards.
+          head=$(gh api "repos/$GH_REPO/commits/main" --jq .sha)
+          if [ "$head" != "$SHA" ]; then
+            publish false "$SHA is no longer the head of main: not publishing."
+          fi
+          publish true "Both workflows passed on $SHA: publishing."
+
   build:
     name: Build Docker image
+    needs: gate
+    if: needs.gate.outputs.publish == 'true'
     runs-on: ubuntu-latest
+    # On the job, not the workflow: a run the gate stops must not cancel a
+    # build that is publishing.
+    concurrency:
+      group: docker-fork-build
+      cancel-in-progress: true
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
+          ref: ${{ needs.gate.outputs.sha }}
           persist-credentials: false
+
+      - name: Read the version
+        id: version
+        run: |
+          echo "version=$(jq -r .version packages/sync-server/package.json)" >> "$GITHUB_OUTPUT"
+          echo "short_sha=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@4d04d5d9486b7bd6fa91e7baf45bbb4f8b9deedd # v4.0.0
@@ -61,10 +122,15 @@ jobs:
         uses: docker/metadata-action@030e881283bb7a6894de51c315a6bfe6a94e05cf # v6.0.0
         with:
           images: ${{ env.IMAGES }}
-          # Every push to `main` is the newest build, so the branch head is the
-          # latest one. There is no release tag to derive a version from.
-          flavor: latest=true
-          tags: ${{ env.TAGS }}
+          # Produces:
+          # - actual-server:latest       (moving tag for the head of `main`)
+          # - actual-server:27.1.0       (moving tag for the upstream version)
+          # - actual-server:sha-abc1234  (immutable tag per commit)
+          # Only the last one when a manual run is on another branch.
+          flavor: latest=${{ github.ref == 'refs/heads/main' }}
+          tags: |
+            type=raw,value=${{ steps.version.outputs.version }},enable=${{ github.ref == 'refs/heads/main' }}
+            type=raw,value=sha-${{ steps.version.outputs.short_sha }}
 
       - name: Login to GitHub Container Registry
         uses: docker/login-action@4907a6ddec9925e35a0a9e82d7399ccc52663121 # v4.1.0

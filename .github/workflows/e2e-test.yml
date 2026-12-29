@@ -1,6 +1,11 @@
 name: E2E Tests
 
 on:
+  # docker-fork.yml publishes a commit only after this passed on it, so every
+  # push to main has to run: no path filter.
+  push:
+    branches:
+      - main
   pull_request:
     paths:
       - 'packages/**'
