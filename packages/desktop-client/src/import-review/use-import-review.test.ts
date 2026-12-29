@@ -2453,6 +2453,97 @@ describe('useImportReview', () => {
     );
   });
 
+  it('sends an edited date with the legs and parent of a matched split', async () => {
+    sendMock.mockImplementation((async (name: string) => {
+      switch (name) {
+        case 'payees-get':
+          return PAYEES;
+        case 'accounts-get':
+          return ACCOUNTS;
+        case 'rules-get':
+          return RULES;
+        case 'get-categories':
+          return CATEGORIES;
+        case 'transactions-parse-file':
+          return PARSED;
+        case 'query':
+          return {
+            data: [
+              {
+                id: 'txn-1',
+                account: 'a-1',
+                date: '2026-09-07',
+                amount: -2500,
+                payee: 'p-2',
+                is_parent: true,
+                imported_id: 'FITID-1',
+                subtransactions: [
+                  {
+                    id: 'child-1',
+                    account: 'a-1',
+                    date: '2026-09-07',
+                    amount: -2500,
+                    category: 'c-1',
+                    is_child: true,
+                    parent_id: 'txn-1',
+                    sort_order: -1,
+                  },
+                ],
+              },
+            ],
+            dependencies: [],
+          };
+        case 'transactions-batch-update':
+          return { added: [], updated: [], deleted: [] };
+        case 'transactions-import':
+          return {
+            updatedPreview: [],
+            added: [],
+            updated: [],
+            errors: [],
+          };
+        default:
+          throw new Error(`unexpected send: ${name}`);
+      }
+    }) as never);
+
+    const { result } = await renderReview();
+    act(() => {
+      result.current.edit(0, {
+        date: '2026-09-09',
+        splits: [
+          { amountCents: -1500, categoryId: 'c-1' },
+          { amountCents: -1000, categoryId: 'c-1' },
+        ],
+      });
+    });
+
+    await act(async () => {
+      await result.current.apply();
+    });
+
+    expect(sendMock).toHaveBeenCalledWith(
+      'transactions-batch-update',
+      expect.objectContaining({
+        added: expect.arrayContaining([
+          expect.objectContaining({ date: '2026-09-09' }),
+        ]),
+        updated: expect.arrayContaining([
+          expect.objectContaining({
+            id: 'txn-1',
+            is_parent: true,
+            date: '2026-09-09',
+            imported_id: 'FITID-1',
+          }),
+          expect.objectContaining({
+            id: 'child-1',
+            date: '2026-09-09',
+          }),
+        ]),
+      }),
+    );
+  });
+
   it('shows a matched split as display context, not an edit', async () => {
     // A row that matched a split already in the budget carries its legs as
     // context so pressing `s` shows the real allocation. It must NOT become

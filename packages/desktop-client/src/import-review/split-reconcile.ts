@@ -135,8 +135,12 @@ export function buildSplitReconciliation(opts: {
   legs: readonly PreviewSplitLeg[];
   /** Live categories, used to drop a category id that no longer exists. */
   liveCategoryIds: ReadonlySet<string>;
+  /** The row's edited date, when the user changed it. */
+  date?: string;
+  /** The bank's id for the row, recorded on the parent so re-imports dedup. */
+  importedId?: string;
 }): SplitReconciliation {
-  const { parent, legs } = opts;
+  const { parent, legs, date, importedId } = opts;
   const children = [...opts.children].sort(bySortOrder);
 
   const added: TransactionEntity[] = [];
@@ -160,10 +164,13 @@ export function buildSplitReconciliation(opts: {
       amount: leg.amountCents,
       category: liveLegCategory(leg.categoryId, opts.liveCategoryIds),
       sort_order: -(index + 1),
+      ...(date ? { date } : {}),
     };
 
     if (!existing) {
-      added.push(makeChild(parent, data));
+      // makeChild copies the parent's date, so the edited date has to be on
+      // the parent passed in: a `date` in `data` is overridden.
+      added.push(makeChild(date ? { ...parent, date } : parent, data));
       return;
     }
     updated.push({ id: existing.id, ...data });
@@ -186,6 +193,8 @@ export function buildSplitReconciliation(opts: {
     is_child: false,
     category: null,
     error: null,
+    ...(date ? { date } : {}),
+    ...(importedId ? { imported_id: importedId } : {}),
   });
 
   return { added, updated, deleted };

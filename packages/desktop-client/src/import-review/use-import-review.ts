@@ -1812,6 +1812,8 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
           children: legsOf(parent),
           legs,
           liveCategoryIds,
+          date: row.edits.date,
+          importedId: row.importedId,
         });
         added.push(...reconciliation.added);
         updated.push(...reconciliation.updated);

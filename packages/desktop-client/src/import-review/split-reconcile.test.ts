@@ -188,6 +188,68 @@ describe('buildSplitReconciliation', () => {
     );
   });
 
+  it('applies an edited date to existing legs, new legs and the parent', () => {
+    const reconciliation = buildSplitReconciliation({
+      parent: parent(),
+      liveCategoryIds: LIVE_CATEGORIES,
+      children: [child({ id: 'child-1' })],
+      legs: [
+        { amountCents: -1500, categoryId: 'c-1' },
+        { amountCents: -1000, categoryId: 'c-2' },
+      ],
+      date: '2026-09-09',
+    });
+
+    expect(reconciliation.added[0]).toEqual(
+      expect.objectContaining({ date: '2026-09-09' }),
+    );
+    expect(reconciliation.updated).toContainEqual(
+      expect.objectContaining({ id: 'child-1', date: '2026-09-09' }),
+    );
+    expect(reconciliation.updated).toContainEqual(
+      expect.objectContaining({ id: 'txn-1', date: '2026-09-09' }),
+    );
+  });
+
+  it('writes no date key when the date was not edited', () => {
+    const reconciliation = buildSplitReconciliation({
+      parent: parent(),
+      liveCategoryIds: LIVE_CATEGORIES,
+      children: [child({ id: 'child-1' })],
+      legs: [
+        { amountCents: -1500, categoryId: 'c-1' },
+        { amountCents: -1000, categoryId: 'c-2' },
+      ],
+    });
+
+    for (const update of reconciliation.updated) {
+      expect(update).not.toHaveProperty('date');
+    }
+  });
+
+  it('writes the bank id on the parent only', () => {
+    const reconciliation = buildSplitReconciliation({
+      parent: parent(),
+      liveCategoryIds: LIVE_CATEGORIES,
+      children: [child({ id: 'child-1' })],
+      legs: [
+        { amountCents: -1500, categoryId: 'c-1' },
+        { amountCents: -1000, categoryId: 'c-2' },
+      ],
+      importedId: 'FITID-9',
+    });
+
+    expect(reconciliation.updated).toContainEqual(
+      expect.objectContaining({ id: 'txn-1', imported_id: 'FITID-9' }),
+    );
+    for (const update of reconciliation.updated.filter(u => u.id !== 'txn-1')) {
+      expect(update).not.toHaveProperty('imported_id');
+    }
+    for (const leg of reconciliation.added) {
+      expect(leg).not.toHaveProperty('imported_id');
+    }
+  });
+
   it('clears the error of a parent whose legs did not add up', () => {
     const reconciliation = buildSplitReconciliation({
       parent: parent({
