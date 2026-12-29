@@ -216,39 +216,40 @@ it, and CI never waits for it.
 
 ## What this fork touches upstream
 
-The fork is **74 commits ahead of upstream's `master`** and 3 behind it, as
-of this commit. Everything else is new:
+The fork is based on upstream **27.1.0** (`ad32f515f` on upstream's `master`).
+Most of what it adds is new files:
 
-|                                                             |                              |
-| ----------------------------------------------------------- | ---------------------------- |
-| `packages/desktop-client/src/import-review/`                | the whole feature — 60 files |
-| `packages/loot-core/src/server/transactions/import/review/` | the domain layer — 34 files  |
+|                                                             |                   |
+| ----------------------------------------------------------- | ----------------- |
+| `packages/desktop-client/src/import-review/`                | the whole feature |
+| `packages/loot-core/src/server/transactions/import/review/` | the domain layer  |
 
 The upstream application files the fork edits are:
 
-|                                                                   |                                                                  |
-| ----------------------------------------------------------------- | ---------------------------------------------------------------- |
-| `packages/desktop-client/src/components/CommandBar.tsx`           | the command bar entry                                            |
-| `packages/desktop-client/src/components/Modals.tsx`               | the modal registry                                               |
-| `packages/desktop-client/src/components/accounts/Account.tsx`     | the import button                                                |
-| `packages/desktop-client/src/components/FinancesApp.tsx`          | the standalone import page route                                 |
-| `packages/desktop-client/src/components/sidebar/Sidebar.tsx`      | the import page shortcut                                         |
-| `packages/desktop-client/src/modals/modalsSlice.ts`               | the modal's slice                                                |
-| `packages/loot-core/src/server/accounts/app.ts`                   | the accounts server                                              |
-| `packages/loot-core/src/server/accounts/sync.ts`                  | the accounts sync                                                |
-| `packages/loot-core/src/server/transactions/import/ofx2json.ts`   | reads the bank/account identity from OFX files                   |
-| `packages/loot-core/src/server/transactions/import/parse-file.ts` | exposes the identities and an identity-only IPC                  |
-| `packages/loot-core/src/server/transactions/app.ts`               | registers the identity-only IPC handler                          |
-| `packages/loot-core/src/server/transactions/transaction-rules.ts` | the transaction rules                                            |
-| `packages/loot-core/src/types/models/transaction.ts`              | the transaction model                                            |
-| `packages/component-library/src/themes/source/colors.ts`          | **one colour token** (`ruleLockText`, for the value a rule owns) |
+|                                                                        |                                                                                        |
+| ---------------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
+| `packages/desktop-client/src/components/CommandBar.tsx`                | the command bar entry                                                                  |
+| `packages/desktop-client/src/components/HelpMenu.tsx`                  | stops the menu's `?` key from firing over the review                                   |
+| `packages/desktop-client/src/components/accounts/Account.tsx`          | the import button                                                                      |
+| `packages/desktop-client/src/components/accounts/Header.tsx`           | a test id on the import button                                                         |
+| `packages/desktop-client/src/components/FinancesApp.tsx`               | the standalone import page route                                                       |
+| `packages/desktop-client/src/components/sidebar/AccountsHeaderRow.tsx` | the import page shortcut                                                               |
+| `packages/desktop-client/src/modals/modalsSlice.ts`                    | the modal's slice                                                                      |
+| `packages/loot-core/src/server/accounts/app.ts`                        | the accounts server                                                                    |
+| `packages/loot-core/src/server/accounts/sync.ts`                       | the accounts sync                                                                      |
+| `packages/loot-core/src/server/transactions/import/ofx2json.ts`        | reads the bank/account identity from OFX files                                         |
+| `packages/loot-core/src/server/transactions/import/parse-file.ts`      | exposes the identities and an identity-only IPC                                        |
+| `packages/loot-core/src/server/transactions/app.ts`                    | registers the identity-only IPC handler                                                |
+| `packages/loot-core/src/server/transactions/transaction-rules.ts`      | the transaction rules                                                                  |
+| `packages/loot-core/src/types/models/transaction.ts`                   | the transaction model                                                                  |
+| `packages/component-library/src/themes/source/colors.ts`               | **two colour tokens** (`ruleLockText` and `ruleLockBorder`, for the value a rule owns) |
 
 The rest of the upstream footprint is documentation, release notes, and the
 e2e fixtures — plus one new file beside the ones above:
 `packages/desktop-client/src/modals/modalsSlice.test.ts`.
 
-That shape is the point: a rebase is a small job, because the feature does
-not spread itself across the codebase.
+That shape is the point: taking a release is a small job, because the feature
+does not spread itself across the codebase.
 
 ## Development
 
@@ -286,7 +287,8 @@ this change break anything":
 | `docs-spelling.yml` | spell-checks the docs                                                                 |
 
 Plus one fork-local workflow, `docker-fork.yml`, which builds and publishes
-the server image.
+the server image once `check.yml` and `e2e-test.yml` have both passed on a
+commit to `main`.
 
 What was dropped, and why:
 
@@ -302,7 +304,7 @@ What was dropped, and why:
   GitHub's macOS runner does not have.
 - **`e2e-test.yml`'s `vrt` job** compares screenshots against upstream's
   committed snapshots. The import review changes what those pages look
-  like, so the snapshots would have to be regenerated on every rebase.
+  like, so the snapshots would have to be regenerated on every release.
 
 That is the same shape most forks of this repository settle on: keep the
 workflows that check your work, delete the ones that publish upstream's
@@ -311,15 +313,18 @@ artifacts.
 ## Running the fork's server
 
 `docker-fork.yml` publishes the sync-server image to this repository's own
-GitHub Container Registry namespace on every push to `main`:
+GitHub Container Registry namespace. A push to `main` is published once the
+unit tests and the browser tests have both passed on it; to publish without
+waiting, run the workflow by hand from the **Actions** tab.
 
 ```bash
 docker compose -f docker/docker-compose.yml pull
 docker compose -f docker/docker-compose.yml up -d
 ```
 
-The tags are `:latest` for the branch head and `:sha-<short-sha>` for each
-commit, so a server can be pinned to the build it is running.
+The tags are `:latest` for the newest build, `:27.1.0` for the newest build on
+that upstream version, and `:sha-<short-sha>` for each commit, so a server can
+be pinned to the build it is running.
 
 The image is built for `linux/amd64` only, on glibc (Debian bookworm). There
 is no Alpine flavour and no 32-bit ARM build.
@@ -331,35 +336,53 @@ is no Alpine flavour and no 32-bit ARM build.
 
 ## Taking upstream's changes
 
-The fork's `main` branch is upstream's release line plus this fork's commits.
-Upstream keeps a `release` branch for its stable line and a `master` branch
-for work in progress; the fork tracks the former.
+The fork takes upstream's releases, not its work in progress. Upstream
+develops on `master` and publishes each release as one squashed commit on
+`release`. Merging that squashed commit conflicts almost everywhere, because
+git cannot see the history behind it, so the fork merges the `master` commit
+the release was cut from. The two have the same content, apart from the
+version numbers.
 
 > **Never click GitHub's "Sync fork" button.** It merges the parent's default
 > branch — upstream's `master` — into the fork's default branch, which is not
 > what the fork wants and does not merge cleanly.
 
-To take a new upstream release:
+To take a new release:
 
-```bash
-git fetch upstream release && git fetch origin
-OLD=$(git rev-parse origin/release)
-git rebase --onto upstream/release "$OLD" main
-git push --force-with-lease origin refs/remotes/upstream/release:refs/heads/release
-git push --force-with-lease origin main
-```
+1. Run `bin/sync-upstream.sh`. It finds the commit, starts the merge on a
+   `sync/upstream-<version>` branch from the fork's `main` on GitHub, deletes the
+   workflows the fork does not use, sets the version numbers, lists the
+   conflicts and stops.
+2. Resolve the conflicts. For `yarn.lock`, take upstream's with
+   `git checkout --theirs yarn.lock`, then run `yarn install`. Keep the fork's
+   own rules in `.github/agents/pr-and-commit-rules.md`, but check them against
+   upstream's pull request template.
+3. Do the work listed under "Needed at the next release" below, if any.
+4. Run `yarn constraints`, `yarn lint`, `yarn typecheck`, `yarn knip` and
+   `yarn test`, then the e2e tests on a new bundle. Conflicts are only part of
+   the work: the 27.1.0 merge also broke a lint rule and two types in files
+   that merged cleanly.
+5. Commit, update the base at the top of "What this fork touches upstream",
+   and open a pull request into `main`. **Merge it with a merge commit**, never
+   a squash or a rebase: the next sync needs the history to find its base.
 
-`OLD` has to come from the fork's own `release` mirror. Using
-`git merge-base main upstream/master` instead gives a much older base, because
-the two upstream lines diverged in May 2026, and would replay the wrong set
-of commits.
+### Needed at the next release
+
+Upstream commit `72dd299be` landed after 27.1.0. With it, an import preview
+returns a made-up `preview-payee-…` id for a payee that does not exist yet,
+where the review expects a name. Before merging it, add a test for what the
+preview returns, then:
+
+- `runRulesWithAppliedRules` in `transaction-rules.ts` has to pass
+  `isPreview` on;
+- `rule-effects.ts` and `build-payload.ts` in the import review have to turn
+  such an id back into a payee name, and never send it to the server.
 
 ## Status
 
 Work in progress, on a personal fork, with no release schedule. This is not
 a branch waiting to go upstream: the fork is maintained for its own sake,
-and it tracks upstream's release line rather than its `master`, so it picks
-up upstream's tested releases instead of work in progress. The import review
+and it follows upstream's releases rather than its work in progress. The import review
 is usable today and is the fork's focus; the rest of Actual is upstream's,
 at upstream's pace.
 
