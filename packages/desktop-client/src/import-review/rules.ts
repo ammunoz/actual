@@ -1,16 +1,16 @@
+import { effectiveTransferAccountId } from '@actual-app/core/server/transactions/import/review/index';
 import type {
   PreviewRow,
   ReviewCategory,
   ReviewPayee,
 } from '@actual-app/core/server/transactions/import/review/index';
-import { effectiveTransferAccountId } from '@actual-app/core/server/transactions/import/review/index';
 import type {
   NewRuleEntity,
   RuleEntity,
 } from '@actual-app/core/types/models/rule';
 
-import type { VendorPattern } from './vendor-pattern';
 import { deriveVendorPattern } from './vendor-pattern';
+import type { VendorPattern } from './vendor-pattern';
 
 /**
  * A condition on the file's raw vendor string.

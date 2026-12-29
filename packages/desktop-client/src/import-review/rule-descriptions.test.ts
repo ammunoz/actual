@@ -9,7 +9,7 @@ import { describeRule } from './rule-descriptions';
 const t = ((key: string, options?: { value?: string }) =>
   options?.value === undefined
     ? key
-    : key.replace('{{value}}', options.value)) as TFunction;
+    : key.replace('{{value}}', options.value)) as unknown as TFunction;
 
 const names = {
   payeeNames: new Map([

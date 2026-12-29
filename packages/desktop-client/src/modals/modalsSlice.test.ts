@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
-import type { Modal } from './modalsSlice';
 import { actions, reducer } from './modalsSlice';
+import type { Modal } from './modalsSlice';
 
 const { pushModal, removeModal, popModal } = actions;
 

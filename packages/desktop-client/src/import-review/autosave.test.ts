@@ -1,12 +1,12 @@
 import { describe, expect, it } from 'vitest';
 
-import type { AutosaveDecision } from './autosave';
 import {
   AUTOSAVE_DELAY_MS,
   canAutosaveOverStored,
   shouldAutosave,
   shouldWarnBeforeUnload,
 } from './autosave';
+import type { AutosaveDecision } from './autosave';
 import { buildSession } from './session';
 import type { ImportReviewSession } from './session';
 

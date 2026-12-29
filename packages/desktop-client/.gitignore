@@ -16,6 +16,7 @@ demo/recordings
 # production
 build
 build-electron
+build-mobile
 build-stats
 stats.json
 

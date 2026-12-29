@@ -18,19 +18,21 @@ yourself.
 
 When you create a pull request, **fill in the template**
 (`.github/PULL_REQUEST_TEMPLATE.md`) — a human asking for a PR expects a ready-to-
-review description, not a blank form. Write the Description, Related issue(s),
-Testing and Checklist sections in **English**, in the PR's normal voice.
+review description, not a blank form. Keep every heading and write in
+**English**, in the PR's normal voice. A hook checks the body when you create the
+PR through the GitHub MCP tool.
 
+- **Leave the "Human Summary" section empty.** The human author writes it; the
+  hook blocks a PR where an agent filled it in.
 - Make the Description say what the change does and why, and disclose that an
   agent filled it out: make the **first line of the Description body**
-  `🤖 This description was filled in by an AI agent.` This satisfies the
-  template's AI-usage disclosure comment, and is the same 🤖 marker used for
-  agent-authored comments below.
-- Check a checklist box only for a claim you actually verified (for example,
-  that a release note was added or that lint and tests pass). Leave boxes that
-  need human judgement — such as self-review — **unchecked**.
-- Keep the template's placeholder comments and structure; write the requested
-  content under each section heading. If there is no related issue, write `None`.
+  `🤖 This description was filled in by an AI agent.` This is the same 🤖 marker
+  used for agent-authored comments below.
+- "Testing" is numbered steps the reader can follow to see the change, not a
+  list of commands you ran. Keep Description and Testing to 150 words in total.
+- For app code changes, fill "Proof" as the `proving-actual-changes` skill
+  describes. Tick "no user-visible effect" only when that is true.
+- If there is no related issue, write `None`.
 
 ## Do not create GitHub issues
 

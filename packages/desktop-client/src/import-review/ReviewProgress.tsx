@@ -15,8 +15,7 @@ export type ReviewProgressProps = {
  * so the bar itself is decorative and is hidden from a screen reader.
  *
  * The shape is the app's own linear progress: a track and a fill. The
- * fill is in the rule lock's colour, so the status line and the ruled
- * cells speak one vocabulary.
+ * fill is the accent colour.
  */
 export function ReviewProgress({ reviewed, total }: ReviewProgressProps) {
   const percent = total > 0 ? (reviewed / total) * 100 : 0;
@@ -41,7 +40,7 @@ export function ReviewProgress({ reviewed, total }: ReviewProgressProps) {
           width: `${percent}%`,
           // The track rounds the ends; a rounded fill would put a
           // corner in the middle of it at partial widths.
-          backgroundColor: theme.ruleLockText,
+          backgroundColor: theme.accent,
         }}
       />
     </View>

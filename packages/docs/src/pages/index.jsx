@@ -22,8 +22,6 @@ export default function Hello() {
       description={pageDescription}
       style={{ position: 'relative' }}
     >
-      <img alt="" src="/img/homepage/hero-bg.svg" className={classes.heroBg} />
-
       <div className={`${classes.main} ${classes.container}`}>
         <h1 className={classes.heroHeading}>Your Finances — made simple</h1>
         <p className={classes.heroText}>
@@ -61,6 +59,7 @@ export default function Hello() {
               dark: '/img/homepage/actual-main-budget-dark.webp',
             }}
             alt="Actual Budget"
+            loading="lazy"
           />
           <Button
             to="https://demo.actualbudget.org/"
@@ -120,6 +119,8 @@ export default function Hello() {
           title="Powerful budgeting made simple"
           srcLight="/img/homepage/actual-main-budget.webp"
           srcDark="/img/homepage/actual-main-budget-dark.webp"
+          width={1900}
+          height={1069}
         >
           <strong>
             Save hundreds of dollars a year (at least!) by tracking your
@@ -136,6 +137,8 @@ export default function Hello() {
           title="The fastest way to manage transactions"
           srcLight="/img/homepage/actual-main-transaction.webp"
           srcDark="/img/homepage/actual-main-transaction-dark.webp"
+          width={1900}
+          height={1069}
         >
           Breeze through your transactions and update them easily with a
           streamlined, minimal interface. Categorizing your transactions
@@ -147,6 +150,8 @@ export default function Hello() {
           title="Oh my, the reports"
           srcLight="/img/homepage/actual-report-dashboard-light.webp"
           srcDark="/img/homepage/actual-report-dashboard-dark.webp"
+          width={1440}
+          height={725}
         >
           Intuitive reports give you a quick way to learn about your finances.
           By default, we include net worth and cash flow reports. Actual also
@@ -156,12 +161,6 @@ export default function Hello() {
       </div>
 
       <div className={classes.featuresSection}>
-        <img
-          alt=""
-          src="/img/homepage/features-bg.svg"
-          className={classes.featuresBg}
-        />
-
         <h2 className={`${classes.featuresSectionHeader} serif-header`}>
           So many features!
         </h2>
@@ -261,7 +260,7 @@ export default function Hello() {
 
         <p
           className={classes.container}
-          style={{ maxWidth: 500, marginTop: '12em', marginBottom: '-12em' }}
+          style={{ maxWidth: 500, marginTop: '5em', marginBottom: 0 }}
         >
           <small style={{ opacity: 0.6 }}>
             * PikaPods donates 20% of fees people like you pay to run Actual on
@@ -316,7 +315,15 @@ function MediumFeature({ title, media, src, flip, children }) {
   );
 }
 
-function BigFeature({ title, media, srcLight, srcDark = null, children }) {
+function BigFeature({
+  title,
+  media,
+  srcLight,
+  srcDark = null,
+  width,
+  height,
+  children,
+}) {
   const imgDark = srcDark ? srcDark : srcLight;
   return (
     <div className={classes.bigFeature}>
@@ -332,6 +339,9 @@ function BigFeature({ title, media, srcLight, srcDark = null, children }) {
             light: srcLight,
             dark: imgDark,
           }}
+          width={width}
+          height={height}
+          loading="lazy"
         />
       )}
     </div>

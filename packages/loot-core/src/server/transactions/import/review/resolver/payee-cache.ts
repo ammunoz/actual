@@ -1,7 +1,7 @@
 import type { ReviewPayee } from '#server/transactions/import/review/types';
 
-import type { FuzzyMatch, FuzzyPayeeCandidate } from './fuzzy';
 import { DEFAULT_MAX_RESULTS, DEFAULT_MIN_SCORE } from './fuzzy';
+import type { FuzzyMatch, FuzzyPayeeCandidate } from './fuzzy';
 
 /**
  * A cache of fuzzy payee matches.

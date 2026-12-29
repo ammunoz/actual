@@ -37,8 +37,8 @@ import {
   widenRule,
 } from './rules';
 import type { VendorRulePattern } from './rules';
-import type { VendorPattern } from './vendor-pattern';
 import { deriveVendorPattern } from './vendor-pattern';
+import type { VendorPattern } from './vendor-pattern';
 
 /** An exact pattern, for the cases where no variable metadata is involved. */
 function isPattern(value: string): VendorRulePattern {

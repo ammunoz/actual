@@ -8,7 +8,7 @@ import { cursorAnnouncement } from './cursor-announcement';
 const t = ((key: string, options?: Record<string, unknown>) =>
   key.replace(/\{\{(\w+)\}\}/g, (_, name: string) =>
     String(options?.[name] ?? ''),
-  )) as TFunction;
+  )) as unknown as TFunction;
 
 const row = {
   index: 3,

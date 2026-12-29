@@ -1,15 +1,43 @@
 // @ts-check
 // Note: type annotations allow type checking and IDEs autocompletion
 
-const { themes } = require('prism-react-renderer');
+const prismThemes = require('./src/prism-themes');
 
 const defaultOptions = {
   editUrl: 'https://github.com/actualbudget/actual/tree/master/packages/docs',
   beforeDefaultRemarkPlugins: [
     require('./src/remark/mentions'),
     require('./src/remark/enforce-doc-links'),
+    require('./src/remark/lazy-images'),
   ],
 };
+
+// Records the visitor's desktop platform on <html data-platform> before the
+// first paint, the same way Docusaurus records the color mode. The download
+// page reads it to lead with the right download without a flash. Phones,
+// tablets and ChromeOS are left unset, and the page then lists every platform.
+// An iPad reports itself as a Mac, so a Mac with a touch screen is left unset.
+const detectPlatformScript = `
+(function () {
+  try {
+    var hint = (navigator.userAgentData && navigator.userAgentData.platform) || '';
+    var agent = navigator.userAgent || '';
+    var platform = '';
+    if (/Android|iPhone|iPad|iPod|CrOS/.test(agent) || /Android|Chrome OS|Chromium OS|iOS/.test(hint)) {
+      platform = '';
+    } else if (/Windows/.test(hint || agent)) {
+      platform = 'windows';
+    } else if (/Mac/i.test(hint || agent)) {
+      platform = navigator.maxTouchPoints > 1 ? '' : 'mac';
+    } else if (/Linux/.test(hint || agent)) {
+      platform = 'linux';
+    }
+    if (platform) {
+      document.documentElement.setAttribute('data-platform', platform);
+    }
+  } catch (error) {}
+})();
+`.replace(/\s*\n\s*/g, '');
 
 /** @type {import('@docusaurus/types').Config} */
 module.exports = {
@@ -20,6 +48,13 @@ module.exports = {
   onBrokenLinks: 'throw',
   onBrokenAnchors: 'throw',
   favicon: 'img/favicon.ico',
+  headTags: [
+    {
+      tagName: 'script',
+      attributes: {},
+      innerHTML: detectPlatformScript,
+    },
+  ],
 
   projectName: 'actualbudget.github.io',
   organizationName: 'actualbudget',
@@ -66,7 +101,11 @@ module.exports = {
           onUntruncatedBlogPosts: 'ignore',
         },
         theme: {
-          customCss: require.resolve('./src/css/custom.css'),
+          customCss: [
+            require.resolve('@fontsource-variable/inter/wght.css'),
+            require.resolve('@fontsource-variable/inter/wght-italic.css'),
+            require.resolve('./src/css/custom.css'),
+          ],
         },
       }),
     ],
@@ -165,8 +204,8 @@ module.exports = {
         copyright: `Copyright © ${new Date().getFullYear()} Actual Budget. Built with Docusaurus.`,
       },
       prism: {
-        theme: themes.github,
-        darkTheme: themes.dracula,
+        theme: prismThemes.light,
+        darkTheme: prismThemes.dark,
         additionalLanguages: ['nginx'],
       },
 
@@ -174,32 +213,6 @@ module.exports = {
         defaultMode: 'light',
         disableSwitch: false,
         respectPrefersColorScheme: true,
-      },
-
-      zoom: {
-        // See: https://github.com/timmywil/panzoom for available options
-        disableZoom: true,
-        // A list of selectors to look for elements to enable pan and zoom
-        selectors: [
-          'div.mermaid[data-processed="true"]:not(.panzoom-exclude *)',
-          'div.docusaurus-mermaid-container:not(.panzoom-exclude *)',
-          '.drawio',
-          '.panzoom-example',
-        ],
-
-        // Whether to wrap the panzoom items in a div with overflow:hidden
-        // This constrains the pan zoom detail into the original container
-        wrap: true,
-
-        // The amount of time to wait in MS before the plugin client module tries to look for
-        // and alter pan zoom elements. Some renders take a little bit before they appear in the
-        // dom to find.
-        timeout: 2000,
-        excludeClass: 'panzoom-exclude',
-
-        toolbar: {
-          enabled: true,
-        },
       },
     }),
   plugins: [
@@ -214,6 +227,14 @@ module.exports = {
           {
             from: '/docs/actual-server-repo-move',
             to: '/docs/install/',
+          },
+          {
+            from: '/docs/experimental/monte-carlo-analysis',
+            to: '/docs/reports/monte-carlo-analysis',
+          },
+          {
+            from: '/docs/experimental/sankey-report',
+            to: '/docs/reports/sankey-report',
           },
         ],
       },
@@ -250,6 +271,5 @@ module.exports = {
         ],
       }),
     ],
-    '@r74tech/docusaurus-plugin-panzoom',
   ],
 };

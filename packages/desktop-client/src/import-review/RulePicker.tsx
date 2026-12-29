@@ -10,8 +10,8 @@ import type { RuleEntity } from '@actual-app/core/types/models/rule';
 
 import { shouldIgnoreKeyEvent } from './keymap';
 import type { RuledField } from './rule-effects';
-import type { ReviewRule, VendorRulePattern } from './rules';
 import { vendorPatternOf, withVendorPattern } from './rules';
+import type { ReviewRule, VendorRulePattern } from './rules';
 import { TextField } from './TextField';
 import type { ReviewPayee } from './types';
 

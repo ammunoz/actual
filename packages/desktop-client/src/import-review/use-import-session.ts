@@ -15,8 +15,8 @@ import { useCallback, useEffect, useState } from 'react';
 
 import { useMetadataPref } from '#hooks/useMetadataPref';
 
-import type { ImportReviewSession } from './session';
 import { readSession, writeSession } from './session';
+import type { ImportReviewSession } from './session';
 
 /**
  * The event the store tells the world about when the session changes.
