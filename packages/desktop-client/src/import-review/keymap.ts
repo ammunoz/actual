@@ -26,6 +26,8 @@ export type ReviewAction =
   | 'move-prev'
   | 'move-first'
   | 'move-last'
+  | 'move-next-attention'
+  | 'move-prev-attention'
   | 'accept'
   | 'accept-confirm'
   | 'accept-override'
@@ -68,6 +70,8 @@ export const REVIEW_ACTIONS = Object.freeze([
   'move-prev',
   'move-first',
   'move-last',
+  'move-next-attention',
+  'move-prev-attention',
   'accept',
   'accept-confirm',
   'accept-override',
@@ -147,18 +151,18 @@ export const REVIEW_SCOPE = 'keyboard-import-transactions';
  * layout, and the help overlay to `shift+slash`, which is `?`. Both are
  * real keys the library can match.
  *
- * `h`/`l` (switch OFX source account) is deliberately absent: Actual's OFX
- * parser discards `ACCTID`, so a multi-account OFX file cannot be addressed
- * without a change to upstream's `ofx2json.ts`.
+ * `h`/`l` (switch OFX source account) is deliberately absent: the parser
+ * keeps the bank's account id, but each parsed row is not tied to it, so a
+ * file with several statements still cannot be split.
  *
  * `w` puts the review aside: the decisions and the edits are saved on this
  * device, and the command bar brings the review back.
  *
- * `o` is deliberately absent: it used to route the rows to another
- * account. A file is imported into the account the review was opened for,
- * because Actual's OFX parser discards the bank's account id, and the
- * boundaries between two statements in one file cannot be recovered from
- * the file itself. Splitting such a file is the user's to do upstream.
+ * `o` is deliberately absent: it used to route rows to another account. A
+ * file is imported into the account the review was opened for; the parser
+ * keeps the bank's account id (to suggest an account and warn on a
+ * mismatch), but each parsed row is not tied to it, so statements in one
+ * file cannot be split.
  *
  * `ctrl+shift+a` is the override: it accepts a row the trust level is
  * holding back. It has a binding of its own rather than overloading
@@ -240,6 +244,8 @@ export const ROW_ACTIONS: readonly ReviewAction[] = Object.freeze([
   'move-prev',
   'move-first',
   'move-last',
+  'move-next-attention',
+  'move-prev-attention',
   'accept',
   'accept-confirm',
   'accept-override',
@@ -270,6 +276,16 @@ export const KEYMAP: readonly KeyBinding[] = Object.freeze([
   {
     keys: 'shift+g',
     action: 'move-last',
+    showInHelp: true,
+  },
+  {
+    keys: 'n',
+    action: 'move-next-attention',
+    showInHelp: true,
+  },
+  {
+    keys: 'shift+n',
+    action: 'move-prev-attention',
     showInHelp: true,
   },
   {

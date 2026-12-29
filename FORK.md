@@ -42,6 +42,7 @@ It applies to `.ofx` and `.qfx` files only. Everything else — CSV, QIF, CAMT
 | <kbd>j</kbd> / <kbd>k</kbd>                                   | Move to the next or previous row                       |
 | <kbd>↓</kbd> / <kbd>↑</kbd>                                   | The same, with the arrow keys                          |
 | <kbd>g</kbd> / <kbd>G</kbd>                                   | Jump to the first or last row                          |
+| <kbd>n</kbd> / <kbd>Shift</kbd>+<kbd>N</kbd>                  | Jump to the next or previous row that needs attention  |
 | <kbd>a</kbd>                                                  | Accept the row and move on                             |
 | <kbd>Ctrl</kbd>+<kbd>a</kbd>                                  | Accept the row and stay on it                          |
 | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>a</kbd>                 | Accept the row even if the review is not sure about it |
@@ -63,11 +64,12 @@ It applies to `.ofx` and `.qfx` files only. Everything else — CSV, QIF, CAMT
 | <kbd>Esc</kbd>                                                | Close the review                                       |
 | <kbd>?</kbd>                                                  | Show the keys                                          |
 
-_The keys as of `1c230d190`, the last commit that touched
-`packages/desktop-client/src/import-review/keymap.ts`. That file is the
-source of truth for the KEYS; the NOTATION follows the review's own hint
-strip, which writes `?` for `shift+slash`. When either changes, this
-table changes with it._
+_`packages/desktop-client/src/import-review/keymap.ts` is the source of truth
+for the keys; the notation follows the review's own hint strip, which writes
+`?` for `shift+slash`. When the keys change, this table changes with them._
+
+A row **needs attention** when you have not decided about it yet and the
+review is holding it back or flagging it.
 
 ### The chain
 
@@ -145,7 +147,8 @@ favour of explicit rules and will be removed in a follow-up.)
   on — not synced — and the command bar brings it back.
 - <kbd>Ctrl</kbd>+<kbd>S</kbd> applies the import. The rows that land are
   **marked**, the same bold the app's own import gives a transaction it has
-  just brought in.
+  just brought in. One <kbd>Ctrl</kbd>+<kbd>Z</kbd> afterwards takes the whole
+  import back.
 
 Every row has a detail section under the list, in four zones: the
 **evidence** the row was built from, the **reason** it is held or flagged,
@@ -173,8 +176,12 @@ the import, when the transactions are already in the budget.
 - A split that was imported before is matched to the old one by the bank's
   id. Its legs are matched by position, so a leg you added by hand may be
   overwritten or deleted.
-- The import is not all-or-nothing. Rows are updated first and imported
-  second, so a failure can leave the updates behind.
+- The import is not all-or-nothing. If it fails partway, what was written
+  before the failure stays, and the review says so. One
+  <kbd>Ctrl</kbd>+<kbd>Z</kbd> takes back everything the import wrote, whether
+  it failed or not.
+- A reconciled transaction cannot be changed from the review. The import
+  leaves it alone, as Actual's own import does.
 
 ## The domain layer under it
 

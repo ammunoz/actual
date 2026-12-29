@@ -90,6 +90,7 @@ import {
 } from './keymap';
 import type { ReviewAction } from './keymap';
 import { LeaveImportModal } from './LeaveImportModal';
+import { findNeedsAttention } from './needs-attention';
 import { suggestFromIdentities } from './ofx-identity';
 import { OwnershipRow } from './OwnershipRow';
 import { ReviewColumns } from './review-columns';
@@ -2156,6 +2157,34 @@ export function ImportPage({
       case 'move-last':
         review.focus(Math.max(0, rows.length - 1));
         break;
+      case 'move-next-attention': {
+        const next = findNeedsAttention(
+          rows,
+          review.evaluations,
+          review.focusedIndex,
+          1,
+        );
+        if (next === -1) {
+          setNotice(t('No more rows need attention below'));
+        } else {
+          review.focus(next);
+        }
+        break;
+      }
+      case 'move-prev-attention': {
+        const prev = findNeedsAttention(
+          rows,
+          review.evaluations,
+          review.focusedIndex,
+          -1,
+        );
+        if (prev === -1) {
+          setNotice(t('No more rows need attention above'));
+        } else {
+          review.focus(prev);
+        }
+        break;
+      }
       case 'accept':
         if (focused) {
           review.decide(review.focusedIndex, 'accept');
@@ -2445,7 +2474,11 @@ export function ImportPage({
       // Composition must never reach the handler at all.
       if (
         shouldIgnoreKeyEvent(event, {
-          allowRepeat: action === 'move-next' || action === 'move-prev',
+          allowRepeat:
+            action === 'move-next' ||
+            action === 'move-prev' ||
+            action === 'move-next-attention' ||
+            action === 'move-prev-attention',
         })
       ) {
         return;

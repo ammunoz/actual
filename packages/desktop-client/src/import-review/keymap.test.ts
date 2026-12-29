@@ -101,6 +101,17 @@ describe('KEYMAP', () => {
     expect(actions).toContain('move-last');
   });
 
+  it('binds the attention jump keys', () => {
+    expect(
+      KEYMAP.find(binding => binding.action === 'move-next-attention'),
+    ).toMatchObject({ keys: 'n', showInHelp: true });
+    expect(
+      KEYMAP.find(binding => binding.action === 'move-prev-attention'),
+    ).toMatchObject({ keys: 'shift+n', showInHelp: true });
+    expect(ROW_ACTIONS).toContain('move-next-attention');
+    expect(ROW_ACTIONS).toContain('move-prev-attention');
+  });
+
   it('binds the decision keys', () => {
     const actions = KEYMAP.map(binding => binding.action);
     expect(actions).toContain('accept');
@@ -180,6 +191,8 @@ describe('actionForHotkey', () => {
   it('tells a shift binding from its plain counterpart', () => {
     expect(actionForHotkey('shift+a')).toBe('accept-all');
     expect(actionForHotkey('shift+r')).toBe('drop-all');
+    expect(actionForHotkey('n')).toBe('move-next-attention');
+    expect(actionForHotkey('shift+n')).toBe('move-prev-attention');
   });
 
   it('tells accept-confirm from accept-all', () => {

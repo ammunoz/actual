@@ -36,6 +36,7 @@ The detail section below the list is about the row you are on, and is split into
 | <Key k="j" />, <Key k="k" />                | Move to the next or previous row                       |
 | <Key arrow="down" />, <Key arrow="up" />    | The same, with the arrow keys                          |
 | <Key k="g" />, <Key mod="shift" k="g" />    | Jump to the first or last row                          |
+| <Key k="n" />, <Key mod="shift" k="n" />    | Jump to the next or previous row that needs attention  |
 | <Key k="a" />                               | Accept the row and move on                             |
 | <Key mod="ctrl" k="a" />                    | Accept the row and stay on it                          |
 | <Key mod="ctrl shift" k="a" />              | Accept the row even if the review is not sure about it |
@@ -55,7 +56,7 @@ The detail section below the list is about the row you are on, and is split into
 | <Key mod="shift" k="r" />                   | Drop every row                                         |
 | <Key k="w" />                               | Put the review aside, and pick it up again later       |
 | <Key mod="ctrl" k="s" />                    | Apply the import                                       |
-| <Key k="escape" />                          | Close the review and throw it away                     |
+| <Key k="escape" />                          | Close the review                                       |
 | <Key k="?" />                               | Show the keys                                          |
 
 <Key k="e" /> edits a row's fields one after another: the payee, then the category, then the notes, and then the amount if the row is flagged about it. Each field you confirm moves on to the next. Confirming the last one accepts the row, just as <Key k="a" /> does, and moves you to the next row.
@@ -66,9 +67,15 @@ The review leaves out the fields it has no business offering: the category of a 
 
 <Key mod="shift" k="e" /> opens the rules that touched the row, so you can see what they did and change them. The picker also offers to write a rule for this row's vendor or payee, or to open a blank rule in the rule editor. Any rule you create applies to future transactions; it does not change the transactions you already have.
 
-<Key k="escape" /> closes the review and throws away what is in it. If you have made any decisions or edits, the review asks you first. To keep the review instead, put it aside with <Key k="w" />.
+<Key k="escape" /> closes the review. If you have made any decisions or edits, the review asks first, and lets you keep reviewing, save the review for later, or discard it. You can also put it aside at any time with <Key k="w" />.
 
-The review holds back the rows it is not sure about, and says why: a payee it does not know, a transaction that repeats an earlier one, or a row whose amount or date the file did not supply properly. You can accept a row anyway, or fix it and import it that way.
+<Key mod="ctrl" k="s" /> applies the import. To take the whole import back, press <Key mod="ctrl" k="z" /> once afterwards. If an import fails partway, the review tells you what happened, and the same undo takes back the part that was saved.
+
+The review holds back the rows it is not sure about, and says why: a payee it does not know, a transaction that repeats an earlier one, or a row whose amount or date the file did not supply properly. You can accept most of these rows anyway with <Key mod="ctrl shift" k="a" />, or fix them first. A row whose amount or date cannot be used is different: it has to be fixed or dropped.
+
+Press <Key k="n" /> to go to the next row that needs attention: one the review holds back or flags, and that you have not decided about yet. <Key mod="shift" k="n" /> goes to the previous one.
+
+A transaction you have already reconciled is left alone. The review says so and does not let you edit the row.
 
 A row you have not looked at is imported anyway. The review counts them as **Unreviewed**, and the count of the rows that will actually land is **Will import**.
 
@@ -78,7 +85,7 @@ If you put a review aside with <Key k="w" />, the command bar offers **Resume th
 
 A file is imported into the account you opened the review for, and every row of the file goes into it.
 
-If your bank put the transactions of more than one account into a single file, they all come here. Actual's OFX parser does not keep the bank's account id, so the review cannot tell where one statement ends and the next begins, and it cannot send part of the file elsewhere. Ask your bank for one file per account.
+If your bank put the transactions of more than one account into a single file, they all come here. The review reads the bank's account details from the file to suggest an account and to warn you when they do not match, but it cannot tell which row belongs to which account, so it cannot send part of the file elsewhere. Ask your bank for one file per account.
 
 :::note
 The payee names you remember are remembered for the whole budget, not per account. If the same vendor name appears in two accounts and you pick a different payee for each, only the last choice is remembered.

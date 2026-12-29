@@ -21,6 +21,8 @@ export const HELP_LABELS: Readonly<Record<ReviewAction, ReactNode>> =
     'move-prev': <Trans>Previous row</Trans>,
     'move-first': <Trans>First row</Trans>,
     'move-last': <Trans>Last row</Trans>,
+    'move-next-attention': <Trans>Next row that needs attention</Trans>,
+    'move-prev-attention': <Trans>Previous row that needs attention</Trans>,
     accept: <Trans>Accept row and advance</Trans>,
     'accept-confirm': <Trans>Accept row (confirm)</Trans>,
     'accept-override': <Trans>Accept row despite its flags</Trans>,

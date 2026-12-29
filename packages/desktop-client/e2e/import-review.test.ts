@@ -342,6 +342,91 @@ test.describe('Keyboard import review', () => {
   }
 
   /**
+   * Import a file whose four rows all need attention: unnamed rows are held
+   * back at cautious, while the named one carries a warning.
+   */
+  async function importAttentionOfx() {
+    const rows = [
+      { date: '20260907', amount: '-25.00', fitid: 'ATTN0001', name: '' },
+      {
+        date: '20260908',
+        amount: '-12.00',
+        fitid: 'ATTN0002',
+        name: '',
+      },
+      {
+        date: '20260909',
+        amount: '-15.00',
+        fitid: 'ATTN0003',
+        name: '<NAME>Demo Grocery Store',
+      },
+      {
+        date: '20260910',
+        amount: '-20.00',
+        fitid: 'ATTN0004',
+        name: '',
+      },
+    ]
+      .map(
+        row => `<STMTTRN>
+<TRNTYPE>DEBIT
+<DTPOSTED>${row.date}000000
+<TRNAMT>${row.amount}
+<FITID>${row.fitid}
+${row.name}
+</STMTTRN>`,
+      )
+      .join('\n');
+
+    const ofx = `OFXHEADER:100
+DATA:OFXSGML
+VERSION:102
+SECURITY:NONE
+ENCODING:USASCII
+CHARSET:1252
+COMPRESSION:NONE
+OLDFILEUID:NONE
+NEWFILEUID:NONE
+
+<OFX>
+<SIGNONMSGSRSV1>
+<SONRS>
+<STATUS><CODE>0<SEVERITY>INFO</STATUS>
+<DTSERVER>20260907120000
+<LANGUAGE>ENG
+</SONRS>
+</SIGNONMSGSRSV1>
+<BANKMSGSRSV1>
+<STMTTRNRS>
+<TRNUID>1
+<STATUS><CODE>0<SEVERITY>INFO</STATUS>
+<STMTRS>
+<CURDEF>USD
+<BANKACCTFROM>
+<BANKID>DEMOBANK
+<ACCTID>DEMO-CHECKING-001
+<ACCTTYPE>CHECKING
+</BANKACCTFROM>
+<BANKTRANLIST>
+<DTSTART>20260901000000
+<DTEND>20260930000000
+${rows}
+</BANKTRANLIST>
+<LEDGERBAL>
+<BALAMT>0.00
+<DTSERVER>20260930000000
+</LEDGERBAL>
+</STMTRS>
+</STMTTRNRS>
+</BANKMSGSRSV1>
+</OFX>
+`;
+    const file = test.info().outputPath('attention.ofx');
+    writeFileSync(file, ofx);
+    await chooseFile(file);
+  }
+
+  /**
    * Import the fixture with two rows that repeat one FITID.
    *
    * The second transaction repeats the first one's FITID, so the trust
@@ -882,6 +967,59 @@ NEWFILEUID:NONE
     // `u` undoes the last decision.
     await page.keyboard.press('u');
     await expect(rows.nth(1)).toHaveAttribute('data-decision', 'pending');
+  });
+
+  test('n and shift+n jump between rows that need attention', async () => {
+    accountPage = await navigation.createAccount({
+      name: 'Keyboard Review Attention',
+      offBudget: false,
+      balance: 0,
+    });
+    await accountPage.waitFor();
+
+    await enableKeyboardReview();
+    await importAttentionOfx();
+
+    const dialog = page.getByTestId('import-review-shell');
+    const rows = dialog.getByTestId('import-review-row');
+    await expect(rows).toHaveCount(4);
+    await expect(rows.nth(0)).toHaveAttribute('data-focused', 'true');
+    await expect(rows.nth(0)).toHaveAttribute('data-gate', 'block');
+    await expect(rows.nth(1)).toHaveAttribute('data-gate', 'block');
+    await expect(rows.nth(2)).toHaveAttribute('data-gate', 'warn');
+    await expect(rows.nth(3)).toHaveAttribute('data-gate', 'block');
+
+    // Decide rows 0 and 2 so they no longer need attention.
+    await page.keyboard.press('a');
+    await expect(rows.nth(0)).toHaveAttribute('data-decision', 'accept');
+    await expect(rows.nth(1)).toHaveAttribute('data-focused', 'true');
+    await page.keyboard.press('j');
+    await expect(rows.nth(2)).toHaveAttribute('data-focused', 'true');
+    await page.keyboard.press('r');
+    await expect(rows.nth(2)).toHaveAttribute('data-decision', 'drop');
+    await expect(rows.nth(3)).toHaveAttribute('data-focused', 'true');
+
+    // `Shift+N` skips the decided row 2 and lands on row 1.
+    await page.keyboard.press('Shift+N');
+    await expect(rows.nth(1)).toHaveAttribute('data-focused', 'true');
+
+    // No more attention above row 1: the notice shows and focus stays.
+    await page.keyboard.press('Shift+N');
+    await expect(dialog.getByTestId('import-review-notice')).toContainText(
+      'No more rows need attention above',
+    );
+    await expect(rows.nth(1)).toHaveAttribute('data-focused', 'true');
+
+    // `n` skips the decided row 2 and lands on row 3.
+    await page.keyboard.press('n');
+    await expect(rows.nth(3)).toHaveAttribute('data-focused', 'true');
+
+    // Nothing below row 3: the notice shows and focus stays.
+    await page.keyboard.press('n');
+    await expect(dialog.getByTestId('import-review-notice')).toContainText(
+      'No more rows need attention below',
+    );
+    await expect(rows.nth(3)).toHaveAttribute('data-focused', 'true');
   });
 
   test('shift+a accepts every row', async () => {

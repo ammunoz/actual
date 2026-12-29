@@ -45,8 +45,9 @@ export const HELP_LIMITATIONS = [
     may be overwritten or deleted.
   </Trans>,
   <Trans key="atomic">
-    The import is not all-or-nothing. Rows are updated first and imported
-    second, so a failure can leave the updates behind.
+    The import is not all-or-nothing. If it fails partway, what was already
+    saved stays in your budget. Pressing Ctrl+Z once takes back everything the
+    import saved.
   </Trans>,
   <Trans key="keyboard-layout">
     Shortcuts use the physical key positions of a US keyboard. Shift+4 is the
