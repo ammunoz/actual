@@ -151,6 +151,18 @@ import { ZoneLabel, ZoneSubhead } from './ZoneLabel';
  */
 const DETAIL_HEIGHT = 312;
 
+/** Actions that would open an editor, split or transfer pane on the row. */
+const EDITING_ACTIONS: ReadonlySet<ReviewAction> = new Set([
+  'edit-chain',
+  'edit-payee',
+  'edit-category',
+  'edit-memo',
+  'edit-amount',
+  'edit-date',
+  'edit-split',
+  'edit-transfer',
+]);
+
 /** The hairline that separates the status line's number pairs. */
 function StatusSeparator() {
   return (
@@ -2107,6 +2119,15 @@ export function ImportPage({
     setLeaveModalOpen(false);
   };
 
+  /** Refuses a change to a reconciled transaction, and says why. */
+  const refuseIfLocked = () => {
+    if (!focused || !review.isLocked(rowKey(focused))) return false;
+    setNotice(
+      t('This transaction is reconciled, so it cannot be changed here.'),
+    );
+    return true;
+  };
+
   /**
    * Do what an action does.
    *
@@ -2119,6 +2140,8 @@ export function ImportPage({
     // row must not sit under the cursor while the cursor is on
     // another row.
     setNotice(null);
+
+    if (EDITING_ACTIONS.has(action) && refuseIfLocked()) return;
 
     switch (action) {
       case 'move-next':
@@ -3517,7 +3540,17 @@ export function ImportPage({
                     >
                       {focusedMemo || '—'}
                     </DetailField>
-                    {review.isAlreadyImported(rowKey(focused)) ? (
+                    {review.isLocked(rowKey(focused)) ? (
+                      <Text
+                        data-testid="import-review-locked"
+                        style={{ color: theme.tableHeaderText }}
+                      >
+                        <Trans>
+                          This transaction is reconciled in your budget, so the
+                          import leaves it alone
+                        </Trans>
+                      </Text>
+                    ) : review.isAlreadyImported(rowKey(focused)) ? (
                       <Text
                         data-testid="import-review-already-imported"
                         style={{ color: theme.tableHeaderText }}
@@ -4045,6 +4078,7 @@ export function ImportPage({
                 categories={review.categories}
                 lockedByRule={focusedLockedEffect}
                 onCommit={(edits: PreviewEdits, chosenPayeeId?: string) => {
+                  if (refuseIfLocked()) return;
                   // A field a rule controls is not the user's to change:
                   // the rule's value lands whatever they type, so the
                   // edit is REFUSED rather than accepted and dropped
@@ -4216,6 +4250,7 @@ export function ImportPage({
                 transferAccountId={transferAccountFor(focused)}
                 transferSetByRule={focusedRuledTransferAccountId !== undefined}
                 onCommit={(edits: PreviewEdits) => {
+                  if (refuseIfLocked()) return;
                   // A row that is already in the budget can be split:
                   // the apply step rewrites the legs of the transaction
                   // it matched, the same way upstream's own UI does when
@@ -4240,6 +4275,7 @@ export function ImportPage({
                 ruledTransferAccountId={focusedRuledTransferAccountId}
                 ruledByRuleDescription={focusedRuledTransferDescription}
                 onCommit={(edits: PreviewEdits) => {
+                  if (refuseIfLocked()) return;
                   review.edit(review.focusedIndex, edits);
                   openPane(null);
                 }}

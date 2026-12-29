@@ -5,7 +5,12 @@ import { aqlQuery } from '#queries/aqlQuery';
 import {
   countUnappliedEditedDuplicates,
   findImportedTransactions,
+  lockedRowKeys,
   matchRowsToTransactions,
+} from './already-imported';
+import type {
+  ImportedTransaction,
+  ImportedTransactions,
 } from './already-imported';
 
 vi.mock('#queries/aqlQuery', () => ({
@@ -33,6 +38,12 @@ describe('findImportedTransactions', () => {
     // imported transaction. The default `inline` shape hides them, so the
     // query has to ask for `all` splits explicitly.
     expect(query.state.tableOptions).toEqual({ splits: 'all' });
+    expect(query.state.selectExpressions).toEqual([
+      'id',
+      'imported_id',
+      'account',
+      'reconciled',
+    ]);
     // The account and the FITIDs are ONE filter: the transaction has to
     // be in the account AND carry one of these FITIDs.
     expect(query.state.filterExpressions).toEqual([
@@ -66,7 +77,10 @@ describe('findImportedTransactions', () => {
       importedIds: ['FITID-SPLIT'],
     });
 
-    expect(found.get('acct-1')?.get('FITID-SPLIT')).toBe('parent-txn');
+    expect(found.get('acct-1')?.get('FITID-SPLIT')).toEqual({
+      id: 'parent-txn',
+      reconciled: false,
+    });
 
     const matched = matchRowsToTransactions(
       [
@@ -134,7 +148,10 @@ describe('findImportedTransactions', () => {
       importedIds: ['FITID-1'],
     });
 
-    expect(found.get('acct-1')?.get('FITID-1')).toBe('txn-1');
+    expect(found.get('acct-1')?.get('FITID-1')).toEqual({
+      id: 'txn-1',
+      reconciled: false,
+    });
   });
 
   it('keeps the first transaction when two carry the same FITID', async () => {
@@ -151,7 +168,54 @@ describe('findImportedTransactions', () => {
       importedIds: ['FITID-1'],
     });
 
-    expect(found.get('acct-1')?.get('FITID-1')).toBe('txn-1');
+    expect(found.get('acct-1')?.get('FITID-1')).toEqual({
+      id: 'txn-1',
+      reconciled: false,
+    });
+  });
+
+  it('maps whether the matched transaction is reconciled', async () => {
+    mockedAqlQuery.mockResolvedValue({
+      data: [
+        {
+          id: 'txn-1',
+          imported_id: 'FITID-1',
+          account: 'acct-1',
+          reconciled: true,
+        },
+        {
+          id: 'txn-2',
+          imported_id: 'FITID-2',
+          account: 'acct-1',
+          reconciled: 1,
+        },
+        {
+          id: 'txn-3',
+          imported_id: 'FITID-3',
+          account: 'acct-1',
+          reconciled: 0,
+        },
+      ],
+      dependencies: [],
+    });
+
+    const found = await findImportedTransactions({
+      accountId: 'acct-1',
+      importedIds: ['FITID-1', 'FITID-2', 'FITID-3'],
+    });
+
+    expect(found.get('acct-1')?.get('FITID-1')).toEqual({
+      id: 'txn-1',
+      reconciled: true,
+    });
+    expect(found.get('acct-1')?.get('FITID-2')).toEqual({
+      id: 'txn-2',
+      reconciled: true,
+    });
+    expect(found.get('acct-1')?.get('FITID-3')).toEqual({
+      id: 'txn-3',
+      reconciled: false,
+    });
   });
 
   it('ignores rows that are not transactions', async () => {
@@ -177,7 +241,9 @@ describe('matchRowsToTransactions', () => {
   it('matches a row to the transaction its FITID found', () => {
     const matched = matchRowsToTransactions(
       [{ previewKey: 'row-0', importedId: 'FITID-1', accountId: 'acct-1' }],
-      new Map([['acct-1', new Map([['FITID-1', 'txn-1']])]]),
+      new Map([
+        ['acct-1', new Map([['FITID-1', { id: 'txn-1', reconciled: false }]])],
+      ]),
     );
 
     expect(matched.get('row-0')).toBe('txn-1');
@@ -191,7 +257,7 @@ describe('matchRowsToTransactions', () => {
       [{ previewKey: 'row-0', importedId: 'FITID-1', accountId: 'acct-1' }],
       new Map([
         ['acct-1', new Map()],
-        ['acct-2', new Map([['FITID-1', 'txn-2']])],
+        ['acct-2', new Map([['FITID-1', { id: 'txn-2', reconciled: false }]])],
       ]),
     );
 
@@ -205,8 +271,8 @@ describe('matchRowsToTransactions', () => {
         { previewKey: 'row-1', importedId: 'FITID-1', accountId: 'acct-2' },
       ],
       new Map([
-        ['acct-1', new Map([['FITID-1', 'txn-1']])],
-        ['acct-2', new Map([['FITID-1', 'txn-2']])],
+        ['acct-1', new Map([['FITID-1', { id: 'txn-1', reconciled: false }]])],
+        ['acct-2', new Map([['FITID-1', { id: 'txn-2', reconciled: false }]])],
       ]),
     );
 
@@ -226,7 +292,9 @@ describe('matchRowsToTransactions', () => {
   it('leaves a row alone when it has no FITID', () => {
     const matched = matchRowsToTransactions(
       [{ previewKey: 'row-0', accountId: 'acct-1' }],
-      new Map([['acct-1', new Map([['FITID-1', 'txn-1']])]]),
+      new Map([
+        ['acct-1', new Map([['FITID-1', { id: 'txn-1', reconciled: false }]])],
+      ]),
     );
 
     expect(matched.size).toBe(0);
@@ -238,7 +306,9 @@ describe('matchRowsToTransactions', () => {
         { previewKey: 'row-0', importedId: 'SAME', accountId: 'acct-1' },
         { previewKey: 'row-1', importedId: 'SAME', accountId: 'acct-1' },
       ],
-      new Map([['acct-1', new Map([['SAME', 'txn-1']])]]),
+      new Map([
+        ['acct-1', new Map([['SAME', { id: 'txn-1', reconciled: false }]])],
+      ]),
     );
 
     expect(matched.size).toBe(0);
@@ -253,8 +323,8 @@ describe('matchRowsToTransactions', () => {
         { previewKey: 'row-1', importedId: 'SAME', accountId: 'acct-2' },
       ],
       new Map([
-        ['acct-1', new Map([['SAME', 'txn-1']])],
-        ['acct-2', new Map([['SAME', 'txn-2']])],
+        ['acct-1', new Map([['SAME', { id: 'txn-1', reconciled: false }]])],
+        ['acct-2', new Map([['SAME', { id: 'txn-2', reconciled: false }]])],
       ]),
     );
 
@@ -272,8 +342,8 @@ describe('matchRowsToTransactions', () => {
         [
           'acct-1',
           new Map([
-            ['FITID-1', 'txn-1'],
-            ['FITID-2', 'txn-2'],
+            ['FITID-1', { id: 'txn-1', reconciled: false }],
+            ['FITID-2', { id: 'txn-2', reconciled: false }],
           ]),
         ],
       ]),
@@ -291,7 +361,9 @@ describe('matchRowsToTransactions', () => {
       { previewKey: 'row-0', importedId: 'SAME', accountId: 'acct-1' },
       { previewKey: 'row-1', importedId: 'SAME', accountId: 'acct-1' },
     ];
-    const imported = new Map([['acct-1', new Map([['SAME', 'txn-1']])]]);
+    const imported = new Map([
+      ['acct-1', new Map([['SAME', { id: 'txn-1', reconciled: false }]])],
+    ]);
 
     const matched = matchRowsToTransactions(rows, imported, {
       editedRowKeys: new Set(['row-0', 'row-1']),
@@ -309,7 +381,9 @@ describe('matchRowsToTransactions', () => {
       { previewKey: 'row-1', importedId: 'SAME', accountId: 'acct-1' },
       { previewKey: 'row-2', importedId: 'SAME', accountId: 'acct-1' },
     ];
-    const imported = new Map([['acct-1', new Map([['SAME', 'txn-1']])]]);
+    const imported = new Map([
+      ['acct-1', new Map([['SAME', { id: 'txn-1', reconciled: false }]])],
+    ]);
 
     const matched = matchRowsToTransactions(rows, imported, {
       editedRowKeys: new Set(['row-1', 'row-2']),
@@ -332,7 +406,9 @@ describe('matchRowsToTransactions', () => {
       },
       { previewKey: 'row-1', importedId: 'SAME', accountId: 'acct-1' },
     ];
-    const imported = new Map([['acct-1', new Map([['SAME', 'txn-1']])]]);
+    const imported = new Map([
+      ['acct-1', new Map([['SAME', { id: 'txn-1', reconciled: false }]])],
+    ]);
 
     const matched = matchRowsToTransactions(rows, imported, {
       editedRowKeys: new Set(['row-0', 'row-1']),
@@ -349,7 +425,9 @@ describe('matchRowsToTransactions', () => {
       { previewKey: 'row-0', importedId: 'SAME', accountId: 'acct-1' },
       { previewKey: 'row-1', importedId: 'SAME', accountId: 'acct-1' },
     ];
-    const imported = new Map([['acct-1', new Map([['SAME', 'txn-1']])]]);
+    const imported = new Map([
+      ['acct-1', new Map([['SAME', { id: 'txn-1', reconciled: false }]])],
+    ]);
 
     expect(
       matchRowsToTransactions(rows, imported, {
@@ -371,6 +449,68 @@ describe('matchRowsToTransactions', () => {
         editedRowKeys: new Set(['row-0']),
       }).size,
     ).toBe(0);
+  });
+});
+
+describe('lockedRowKeys', () => {
+  it('locks a row whose transaction is reconciled in its account', () => {
+    const locked = lockedRowKeys(
+      [
+        { previewKey: 'row-0', importedId: 'FITID-1', accountId: 'acct-1' },
+        { previewKey: 'row-1', importedId: 'FITID-2', accountId: 'acct-1' },
+      ],
+      new Map([
+        [
+          'acct-1',
+          new Map([
+            ['FITID-1', { id: 'txn-1', reconciled: true }],
+            ['FITID-2', { id: 'txn-2', reconciled: false }],
+          ]),
+        ],
+      ]),
+    );
+
+    expect([...locked]).toEqual(['row-0']);
+  });
+
+  it('locks every duplicate row of a reconciled FITID', () => {
+    const locked = lockedRowKeys(
+      [
+        { previewKey: 'row-0', importedId: 'SAME', accountId: 'acct-1' },
+        { previewKey: 'row-1', importedId: 'SAME', accountId: 'acct-1' },
+      ],
+      new Map([
+        ['acct-1', new Map([['SAME', { id: 'txn-1', reconciled: true }]])],
+      ]),
+    );
+
+    expect([...locked].sort()).toEqual(['row-0', 'row-1']);
+  });
+
+  it('does not lock a row with the same FITID in another account', () => {
+    const imported: ImportedTransactions = new Map([
+      [
+        'acct-1',
+        new Map<string, ImportedTransaction>([
+          ['SAME', { id: 'txn-1', reconciled: true }],
+        ]),
+      ],
+      [
+        'acct-2',
+        new Map<string, ImportedTransaction>([
+          ['SAME', { id: 'txn-2', reconciled: false }],
+        ]),
+      ],
+    ]);
+    const locked = lockedRowKeys(
+      [
+        { previewKey: 'row-0', importedId: 'SAME', accountId: 'acct-1' },
+        { previewKey: 'row-1', importedId: 'SAME', accountId: 'acct-2' },
+      ],
+      imported,
+    );
+
+    expect([...locked]).toEqual(['row-0']);
   });
 });
 

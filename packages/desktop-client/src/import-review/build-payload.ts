@@ -568,6 +568,11 @@ export type BuildUpdateOpts = {
   /** The rows the user edited, keyed by the row's key. */
   editedRowKeys: ReadonlySet<string>;
   /**
+   * Rows whose transaction is reconciled in the budget. They are left to
+   * the normal import, which ignores a reconciled match.
+   */
+  lockedRowKeys?: ReadonlySet<string>;
+  /**
    * Edited rows whose FITID repeats one earlier in the file and which were
    * chosen to update the existing transaction.
    *
@@ -658,6 +663,7 @@ export function buildUpdatePayload(
 
   for (const row of state.rows) {
     const key = rowKey(row);
+    if (opts.lockedRowKeys?.has(key)) continue;
     if (!opts.editedRowKeys.has(key)) continue;
 
     const transactionId = opts.matchedTransactionIds.get(key);

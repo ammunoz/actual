@@ -64,6 +64,12 @@ export type LookupRow = {
   decision?: PreviewDecision | undefined;
 };
 
+/** A transaction the lookup found, and whether it is reconciled. */
+export type ImportedTransaction = {
+  id: string;
+  reconciled: boolean;
+};
+
 /**
  * The transactions the budget already holds, keyed by the account and then
  * by the FITID that found them.
@@ -74,7 +80,7 @@ export type LookupRow = {
  */
 export type ImportedTransactions = ReadonlyMap<
   string,
-  ReadonlyMap<string, string>
+  ReadonlyMap<string, ImportedTransaction>
 >;
 
 /**
@@ -113,25 +119,29 @@ export async function findImportedTransactions(opts: {
         imported_id: { $oneof: ids },
         is_child: false,
       })
-      .select(['id', 'imported_id', 'account'])
+      .select(['id', 'imported_id', 'account', 'reconciled'])
       .options({ splits: 'all' }),
   );
 
-  const found = new Map<string, Map<string, string>>();
+  const found = new Map<string, Map<string, ImportedTransaction>>();
   // The query's own type is `any`, so the rows are narrowed here rather
   // than trusted.
   const rows: unknown[] = Array.isArray(data) ? data : [];
   for (const row of rows) {
     if (!isRecord(row)) continue;
-    const { id, imported_id: importedId, account } = row;
+    const { id, imported_id: importedId, account, reconciled } = row;
     if (typeof id !== 'string' || id.length === 0) continue;
     if (typeof importedId !== 'string' || importedId.length === 0) continue;
     if (typeof account !== 'string' || account.length === 0) continue;
+    // Older query mocks and some shapes omit `reconciled` or return it as
+    // a number; only an explicit true/1 means the transaction is locked.
+    const isReconciled = reconciled === true || reconciled === 1;
     // The first transaction wins, the same way upstream's matching pass
     // takes the first row with that imported id.
-    const forAccount = found.get(account) ?? new Map<string, string>();
+    const forAccount =
+      found.get(account) ?? new Map<string, ImportedTransaction>();
     if (!forAccount.has(importedId)) {
-      forAccount.set(importedId, id);
+      forAccount.set(importedId, { id, reconciled: isReconciled });
     }
     found.set(account, forAccount);
   }
@@ -202,8 +212,9 @@ export function matchRowsToTransactions(
     const importedId = row.importedId;
     if (!importedId) continue;
     const key = ambiguityKey(row.accountId, importedId);
-    const transactionId = imported.get(row.accountId ?? '')?.get(importedId);
-    if (!transactionId) continue;
+    const transaction = imported.get(row.accountId ?? '')?.get(importedId);
+    if (!transaction) continue;
+    const transactionId = transaction.id;
     if (counts.get(key) === 1) {
       matched.set(rowKey(row), transactionId);
       continue;
@@ -220,6 +231,29 @@ export function matchRowsToTransactions(
     matched.set(rowKey(row), transactionId);
   }
   return matched;
+}
+
+/**
+ * Pure: the rows whose FITID maps to a reconciled transaction in the row's
+ * own account.
+ *
+ * Duplicates are included: a reconciled FITID locks every row that repeats
+ * it, even though `matchRowsToTransactions` leaves duplicate rows unmatched.
+ */
+export function lockedRowKeys(
+  rows: readonly LookupRow[],
+  imported: ImportedTransactions,
+): Set<string> {
+  const locked = new Set<string>();
+  for (const row of rows) {
+    const importedId = row.importedId;
+    if (!importedId) continue;
+    const transaction = imported.get(row.accountId ?? '')?.get(importedId);
+    if (transaction?.reconciled) {
+      locked.add(rowKey(row));
+    }
+  }
+  return locked;
 }
 
 /**

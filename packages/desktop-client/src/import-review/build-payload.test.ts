@@ -1561,6 +1561,34 @@ describe('buildUpdatePayload', () => {
       }).updates,
     ).toEqual([]);
   });
+
+  it('produces no update for a locked edited row, even as an allowed duplicate', () => {
+    const state = buildState([
+      mkRow({
+        flags: [{ kind: 'duplicate', code: 'FITID-DUP-001' }],
+      }),
+    ]);
+    const edited = {
+      ...state,
+      rows: state.rows.map(row => ({
+        ...row,
+        edits: { ...row.edits, memo: 'a note' },
+      })),
+    };
+    const allowed = new Set(['row-0']);
+
+    expect(
+      buildUpdatePayload(edited, {
+        accountId: 'a-1',
+        matchedTransactionIds: MATCHED,
+        payees: PAYEES,
+        categories: CATEGORIES,
+        editedRowKeys: allowed,
+        lockedRowKeys: allowed,
+        allowDuplicateEditRowKeys: allowed,
+      }).updates,
+    ).toEqual([]);
+  });
 });
 
 describe('buildApplyPayload — a user payee edit beats the resolver match', () => {

@@ -69,6 +69,7 @@ import { setNewTransactions } from '#transactions/transactionsSlice';
 import {
   countUnappliedEditedDuplicates,
   findImportedTransactions,
+  lockedRowKeys,
   matchRowsToTransactions,
 } from './already-imported';
 import type { ImportedTransactions } from './already-imported';
@@ -152,6 +153,7 @@ type UndoSnapshot = {
    * transaction.
    */
   matchedTransactionIds: ReadonlyMap<string, string>;
+  lockedRowKeys: ReadonlySet<string>;
   editedRowKeys: ReadonlySet<string>;
   /**
    * The vendor-map entries the review had earned when the snapshot was
@@ -364,6 +366,12 @@ export type ImportReviewState = {
    * guarantee that a split is never dropped silently.
    */
   isAlreadyImported: (key: string) => boolean;
+  /**
+   * Whether the row corresponds to a reconciled transaction in the budget.
+   * Reconciled transactions are left alone by the import and cannot be
+   * edited here.
+   */
+  isLocked: (key: string) => boolean;
   /**
    * What closing the review would throw away: the rows the user decided
    * and the rows the user edited.
@@ -834,6 +842,15 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
   >(new Map());
 
   /**
+   * Rows whose FITID maps to a reconciled transaction. Kept in state beside
+   * the matched ids so a resumed review and any re-lookup redraw with the
+   * right locks.
+   */
+  const [lockedRowKeysState, setLockedRowKeysState] = useState<
+    ReadonlySet<string>
+  >(new Set());
+
+  /**
    * The budget's transactions keyed by account and FITID, as the lookup
    * found them.
    *
@@ -948,6 +965,7 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
       categoryList: readonly ReviewCategory[],
     ): Promise<{
       matched: Map<string, string>;
+      locked: Set<string>;
       effects: RuleEffects;
       ambiguous: Set<string>;
       splitLegs: Map<string, readonly PreviewSplitLeg[]>;
@@ -965,11 +983,13 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
       const matched = new Map<string, string>(
         matchRowsToTransactions(rows, alreadyImported),
       );
+      const locked = lockedRowKeys(rows, alreadyImported);
 
       const accountRows = rows.filter(row => row.accountId === accountId);
       if (accountRows.length === 0) {
         return {
           matched,
+          locked,
           effects: EMPTY_EFFECTS,
           ambiguous: new Set(),
           splitLegs: new Map(),
@@ -1019,6 +1039,7 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
         }
         return {
           matched,
+          locked,
           effects: EMPTY_EFFECTS,
           ambiguous: new Set(),
           splitLegs: new Map(),
@@ -1130,7 +1151,7 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
         }
       }
 
-      return { matched, effects, ambiguous, splitLegs };
+      return { matched, locked, effects, ambiguous, splitLegs };
     },
     [fuzzyCache],
   );
@@ -1410,12 +1431,8 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
 
         // Which rows are ALREADY in the budget? Asked again, because the
         // budget may have changed since the review was put aside.
-        const { matched, effects, ambiguous, splitLegs } = await lookupMatches(
-          state.rows,
-          accountId,
-          payeeList,
-          categoryList,
-        );
+        const { matched, locked, effects, ambiguous, splitLegs } =
+          await lookupMatches(state.rows, accountId, payeeList, categoryList);
         if (cancelled) return;
 
         // Show the real allocation of splits already in the budget. This
@@ -1460,6 +1477,7 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
         }
 
         setMatchedTransactionIds(matched);
+        setLockedRowKeysState(locked);
         ruleEffectsRef.current = effects;
         setRuleEffects(effects);
         commitState(finalState);
@@ -1482,6 +1500,7 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
       // previous parse belong to rows that no longer exist.
       editedRowKeys.current = new Set();
       setMatchedTransactionIds(new Map());
+      setLockedRowKeysState(new Set());
       importedRef.current = new Map();
       vendorChoices.current = new Map();
       undoStack.current = [];
@@ -1633,12 +1652,8 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
 
         // Which rows are ALREADY in the budget, and what did the rules do
         // to them?
-        const { matched, effects, ambiguous, splitLegs } = await lookupMatches(
-          next.rows,
-          accountId,
-          payeeList,
-          categoryList,
-        );
+        const { matched, locked, effects, ambiguous, splitLegs } =
+          await lookupMatches(next.rows, accountId, payeeList, categoryList);
         if (cancelled) return;
 
         // Attach the matched split allocations as display context on the
@@ -1684,6 +1699,7 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
         // until the review is ready, so the rows were never visible
         // before the answers arrived.
         setMatchedTransactionIds(matched);
+        setLockedRowKeysState(locked);
         ruleEffectsRef.current = effects;
         setRuleEffects(effects);
         commitState(final);
@@ -1926,6 +1942,7 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
       const snapshot: UndoSnapshot = {
         state: current,
         matchedTransactionIds,
+        lockedRowKeys: lockedRowKeysState,
         editedRowKeys: new Set(editedRowKeys.current),
         vendorChoices: new Map(vendorChoices.current),
         focusedIndex: cursor,
@@ -1934,7 +1951,7 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
       undoStack.current = [...stack.slice(-(MAX_UNDO_STEPS - 1)), snapshot];
       return snapshot;
     },
-    [matchedTransactionIds],
+    [matchedTransactionIds, lockedRowKeysState],
   );
 
   const decide = useCallback(
@@ -2051,6 +2068,13 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
     [matchedTransactionIds],
   );
 
+  const isLocked = useCallback(
+    (key: string) => {
+      return lockedRowKeysState.has(key);
+    },
+    [lockedRowKeysState],
+  );
+
   /**
    * Put the cursor on a row.
    *
@@ -2097,6 +2121,7 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
     // points at a transaction it no longer matches would have that
     // transaction edited.
     setMatchedTransactionIds(last.matchedTransactionIds);
+    setLockedRowKeysState(last.lockedRowKeys);
     commitState(last.state);
     // The cursor goes back to where it was. Accepting a row moves it on,
     // so without this the undo leaves the user looking at the next row
@@ -2473,6 +2498,10 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
         isRuledTransfer: isRuledTransfer(ruleEffectsRef.current, references),
       };
 
+      // Reconciled transactions are left to the normal import. Compute the
+      // locked rows from the lookup now so every write path skips them.
+      const lockedKeys = lockedRowKeys(liveState.rows, importedRef.current);
+
       // The gate's answer is needed twice below — to decide which duplicate
       // row is eligible, and to decide which split rows may be reconciled.
       // Compute it once so both places apply the SAME predicate.
@@ -2481,7 +2510,10 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
       for (const row of liveState.rows) {
         const evaluation = evaluateRow(row, liveState.trustLevel, gateOpts);
         evaluations.set(rowKey(row), evaluation);
-        if (duplicateBypassAllowed(row, evaluation, liveState.trustLevel)) {
+        if (
+          !lockedKeys.has(rowKey(row)) &&
+          duplicateBypassAllowed(row, evaluation, liveState.trustLevel)
+        ) {
           eligibleRowKeys.add(rowKey(row));
         }
       }
@@ -2521,6 +2553,7 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
       // desktop UI does when a split is edited: it rewrites the legs and
       // sends the difference.
       const splitRows = liveState.rows.filter(row => {
+        if (lockedKeys.has(rowKey(row))) return false;
         if (!isSplitRow(row.edits)) return false;
         const evaluation = evaluations.get(rowKey(row));
         if (!evaluation) return false;
@@ -2554,6 +2587,7 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
         payees: toPayeeRefs(payees),
         categories: categories.map(c => ({ id: c.id })),
         editedRowKeys: editedRowKeys.current,
+        lockedRowKeys: lockedKeys,
         allowDuplicateEditRowKeys: new Set(duplicateMatches.keys()),
         ruleEffects: ruleEffectsRef.current,
       });
@@ -2575,7 +2609,7 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
       // with a repeated FITID went to the import, where its edits are lost.
       const appliedRowKeys = new Set(updatedRowKeys);
       unappliedDuplicates = countUnappliedEditedDuplicates({
-        rows: liveState.rows,
+        rows: liveState.rows.filter(row => !lockedKeys.has(rowKey(row))),
         editedRowKeys: editedRowKeys.current,
         appliedRowKeys,
       });
@@ -2947,6 +2981,7 @@ export function useImportReview(opts: UseImportReviewOpts): ImportReviewState {
     refreshRuleEffects,
     unsavedWork: unsaved,
     isAlreadyImported,
+    isLocked,
     decide,
     decideAll,
     edit,
