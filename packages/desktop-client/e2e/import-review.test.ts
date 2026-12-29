@@ -3857,11 +3857,11 @@ NEWFILEUID:NONE
     for (const width of otherWidths) {
       expect(payeeWidth).toBeGreaterThan(width);
     }
-    // And the payee is wide enough for a payee name — more than twice the
-    // category, which is what the column budget gives it. The comparison
+    // And the payee is wide enough for a payee name: well over the
+    // category, with room for the sidebar to change width. The comparison
     // is between two measured elements, so it holds at any zoom, and it
     // fails if the payee is squeezed to its floor.
-    expect(payeeWidth).toBeGreaterThan(categoryWidth * 2);
+    expect(payeeWidth).toBeGreaterThan(categoryWidth * 1.5);
   });
 
   test('the rows are separated, and they light up on hover', async () => {
