@@ -56,9 +56,11 @@ These come from `CODE_REVIEW_GUIDELINES.md` and are non-negotiable unless the PR
 
 ## Commit / PR rules (from `.github/agents/pr-and-commit-rules.md`)
 
-Verify and flag misses as Important.
+These are mandatory for AI-authored PRs. Verify and flag misses as Important.
 
-- The "PR description" CI check is green.
+- Commit messages prefixed with `[AI]`.
+- PR title prefixed with `[AI]`.
+- PR template filled in (English, with a 🤖 disclosure that an agent wrote it).
 - No `--no-verify`, `--no-gpg-sign`, force-pushes to main, or destructive git ops.
 
 ## Specific files / paths to give extra scrutiny
