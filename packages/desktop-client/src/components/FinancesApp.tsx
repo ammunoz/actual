@@ -20,6 +20,7 @@ import { useNavigate } from '#hooks/useNavigate';
 import { useNewsNotification } from '#hooks/useNewsNotification';
 import { ScrollProvider } from '#hooks/useScrollListener';
 import { useTemplateMigration } from '#hooks/useTemplateMigration';
+import { ImportPage } from '#import-review';
 import { addNotification } from '#notifications/notificationsSlice';
 import { useDispatch, useSelector } from '#redux';
 
@@ -537,6 +538,34 @@ export function FinancesApp() {
                           resetKeys={[location.pathname]}
                         >
                           <NarrowAlternate name="Account" />
+                        </ErrorBoundary>
+                      }
+                    />
+
+                    <Route
+                      path="/import"
+                      element={
+                        <ErrorBoundary
+                          FallbackComponent={FeatureErrorFallback}
+                          resetKeys={[location.pathname]}
+                        >
+                          {/* The Titlebar is absolutely positioned over the
+                              route area; leave room for it (36px) so the
+                              review's header and Import button are not
+                              covered by the notifications/help controls.
+                              On narrow screens the mobile header slot
+                              reserves its own space instead, so no extra
+                              top padding is needed there. */}
+                          <View
+                            style={{
+                              height: '100%',
+                              display: 'flex',
+                              flexDirection: 'column',
+                              paddingTop: isNarrowWidth ? 0 : 36,
+                            }}
+                          >
+                            <ImportPage />
+                          </View>
                         </ErrorBoundary>
                       }
                     />
