@@ -794,6 +794,261 @@ describe('Account sync', () => {
       expect(notYetImported.imported_id).toBe('new-import-id');
     },
   );
+
+  describe('transfer mirror guard', () => {
+    async function prepareTwoAccounts() {
+      const { id: accountA } = await prepareDatabase();
+      const accountB = await db.insertAccount({
+        id: 'two',
+        name: 'Account B',
+        offbudget: 0,
+      });
+      const transferPayeeA = (await db.getPayees()).find(
+        p => p.transfer_acct === accountA,
+      )!.id;
+      const transferPayeeB = await db.insertPayee({
+        id: 'transfer-two',
+        name: '',
+        transfer_acct: accountB,
+      });
+      return { accountA, accountB, transferPayeeA, transferPayeeB };
+    }
+
+    async function insertTransferPair({
+      sourceId,
+      sourceAccount,
+      sourcePayee,
+      mirrorId,
+      mirrorAccount,
+      mirrorPayee,
+      date = '2024-04-05',
+    }: {
+      sourceId: string;
+      sourceAccount: string;
+      sourcePayee: string;
+      mirrorId: string;
+      mirrorAccount: string;
+      mirrorPayee: string;
+      date?: string;
+    }) {
+      // Insert both legs directly so no transfer hooks fire while setting up.
+      await db.insertTransaction({
+        id: sourceId,
+        account: sourceAccount,
+        amount: -2000,
+        date,
+        payee: sourcePayee,
+        transfer_id: mirrorId,
+      });
+      await db.insertTransaction({
+        id: mirrorId,
+        account: mirrorAccount,
+        amount: 2000,
+        date,
+        payee: mirrorPayee,
+        transfer_id: sourceId,
+      });
+    }
+
+    test('binds the linked mirror over a closer ordinary row', async () => {
+      const { accountA, accountB, transferPayeeA, transferPayeeB } =
+        await prepareTwoAccounts();
+      await insertTransferPair({
+        sourceId: 'source-in-a',
+        sourceAccount: accountA,
+        sourcePayee: transferPayeeB,
+        mirrorId: 'mirror-in-b',
+        mirrorAccount: accountB,
+        mirrorPayee: transferPayeeA,
+        date: '2024-04-09',
+      });
+      await db.insertTransaction({
+        id: 'ordinary-in-b',
+        account: accountB,
+        amount: 2000,
+        date: '2024-04-06',
+        payee: transferPayeeA,
+      });
+
+      const { added, updated } = await reconcileTransactions(accountB, [
+        {
+          date: '2024-04-05',
+          amount: 2000,
+          payee: transferPayeeA,
+          imported_id: 'b-statement-fitid',
+        },
+      ]);
+
+      expect(added).toHaveLength(0);
+      expect(updated).toContain('mirror-in-b');
+      expect(updated).not.toContain('ordinary-in-b');
+      const transactions = await getAllTransactions();
+      const mirror = transactions.find(t => t.id === 'mirror-in-b');
+      expect(mirror.imported_id).toBe('b-statement-fitid');
+      expect(mirror.transfer_id).toBe('source-in-a');
+      expect(
+        transactions.find(t => t.id === 'ordinary-in-b').imported_id,
+      ).toBeNull();
+    });
+
+    test('never binds a deleted mirror', async () => {
+      const { accountA, accountB, transferPayeeA, transferPayeeB } =
+        await prepareTwoAccounts();
+      await insertTransferPair({
+        sourceId: 'source-in-a',
+        sourceAccount: accountA,
+        sourcePayee: transferPayeeB,
+        mirrorId: 'deleted-mirror',
+        mirrorAccount: accountB,
+        mirrorPayee: transferPayeeA,
+      });
+      await db.deleteTransaction(await db.getTransaction('deleted-mirror')!);
+
+      const result = await reconcileTransactions(
+        accountB,
+        [
+          {
+            date: '2024-04-05',
+            amount: 2000,
+            payee: transferPayeeA,
+            imported_id: 'b-statement-fitid',
+          },
+        ],
+        { reimportDeleted: true },
+      );
+      expect(result.updated).not.toContain('deleted-mirror');
+      const live = (await getAllTransactions()).find(
+        t => t.imported_id === 'b-statement-fitid',
+      );
+      expect(live).toBeDefined();
+    });
+
+    test('does not prefer a mirror whose source is deleted', async () => {
+      const { accountA, accountB, transferPayeeA, transferPayeeB } =
+        await prepareTwoAccounts();
+      await insertTransferPair({
+        sourceId: 'source-in-a',
+        sourceAccount: accountA,
+        sourcePayee: transferPayeeB,
+        mirrorId: 'mirror-in-b',
+        mirrorAccount: accountB,
+        mirrorPayee: transferPayeeA,
+        date: '2024-04-08',
+      });
+      await db.deleteTransaction(await db.getTransaction('source-in-a')!);
+      await db.insertTransaction({
+        id: 'ordinary-in-b',
+        account: accountB,
+        amount: 2000,
+        date: '2024-04-06',
+        payee: transferPayeeA,
+      });
+
+      const { updated } = await reconcileTransactions(accountB, [
+        {
+          date: '2024-04-05',
+          amount: 2000,
+          payee: transferPayeeA,
+          imported_id: 'b-statement-fitid',
+        },
+      ]);
+
+      expect(updated).toContain('ordinary-in-b');
+      expect(updated).not.toContain('mirror-in-b');
+    });
+
+    test('flags ambiguity with two pairs and creates no new transaction', async () => {
+      const { accountA, accountB, transferPayeeA, transferPayeeB } =
+        await prepareTwoAccounts();
+      for (const id of ['1', '2']) {
+        await insertTransferPair({
+          sourceId: `source-${id}`,
+          sourceAccount: accountA,
+          sourcePayee: transferPayeeB,
+          mirrorId: `mirror-${id}`,
+          mirrorAccount: accountB,
+          mirrorPayee: transferPayeeA,
+        });
+      }
+
+      const preview = await reconcileTransactions(
+        accountB,
+        [
+          {
+            date: '2024-04-05',
+            amount: 2000,
+            payee: transferPayeeA,
+            imported_id: 'b-statement-fitid',
+          },
+        ],
+        { isPreview: true },
+      );
+      expect(
+        preview.ruledTransactions?.some(
+          trans =>
+            (trans as { _ambiguousTransfer?: boolean })._ambiguousTransfer ===
+            true,
+        ),
+      ).toBe(true);
+      expect(preview.added).toHaveLength(0);
+
+      const result = await reconcileTransactions(accountB, [
+        {
+          date: '2024-04-05',
+          amount: 2000,
+          payee: transferPayeeA,
+          imported_id: 'b-statement-fitid',
+        },
+      ]);
+      expect(result.added).toHaveLength(0);
+      expect(result.updated).toHaveLength(1);
+      expect(await getAllTransactions()).toHaveLength(4);
+      expect(
+        (await getAllTransactions()).filter(t => t.account === accountB),
+      ).toHaveLength(2);
+    });
+
+    test('never touches a transaction in the other account', async () => {
+      const { accountA, accountB, transferPayeeA } = await prepareTwoAccounts();
+      const accountC = await db.insertAccount({
+        id: 'three',
+        name: 'Account C',
+        offbudget: 0,
+      });
+      const transferPayeeC = await db.insertPayee({
+        id: 'transfer-three',
+        name: '',
+        transfer_acct: accountC,
+      });
+      await insertTransferPair({
+        sourceId: 'source-in-c',
+        sourceAccount: accountC,
+        sourcePayee: transferPayeeA,
+        mirrorId: 'incoming-in-a',
+        mirrorAccount: accountA,
+        mirrorPayee: transferPayeeC,
+      });
+
+      const { added, updated } = await reconcileTransactions(accountB, [
+        {
+          date: '2024-04-05',
+          amount: 2000,
+          payee: transferPayeeA,
+          imported_id: 'b-statement-fitid',
+        },
+      ]);
+
+      expect(updated).not.toContain('incoming-in-a');
+      expect(added).toHaveLength(1);
+      const incoming = (await getAllTransactions()).find(
+        t => t.id === 'incoming-in-a',
+      );
+      expect(incoming.imported_id).toBeNull();
+      expect(incoming.payee).toBe(transferPayeeC);
+      expect(incoming.transfer_id).toBe('source-in-c');
+    });
+  });
+
   test('bank sync does not fuzzy-match children of an exactly matched split', async () => {
     const { id } = await prepareDatabase();
 

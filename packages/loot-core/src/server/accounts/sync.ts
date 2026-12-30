@@ -13,7 +13,10 @@ import { post } from '#server/post';
 import { getServer } from '#server/server-config';
 import { batchMessages } from '#server/sync';
 import { batchUpdateTransactions } from '#server/transactions';
-import { runRules } from '#server/transactions/transaction-rules';
+import {
+  runRules,
+  runRulesWithAppliedRules,
+} from '#server/transactions/transaction-rules';
 import {
   defaultMappings,
   mappingsFromString,
@@ -32,6 +35,7 @@ import {
 import type {
   AccountEntity,
   BankSyncResponse,
+  PreviewTransaction,
   TransactionEntity,
 } from '#types/models';
 
@@ -642,6 +646,29 @@ export type ReconcileTransactionsResult = {
     ignored?: boolean;
     tombstone?: boolean;
   }>;
+  /**
+   * The transactions as the RULES left them, one per row the import took
+   * in, in order.
+   *
+   * The import runs the rules before it matches or adds anything, so this
+   * is what a rule DID to each row. A caller that wants to show the user
+   * what will happen — "a rule sets this category" — needs exactly this,
+   * and there was no way to get it: `added` carried only ids, and
+   * `updatedPreview` carried only the rows that matched something.
+   *
+   * The transactions are the ones the engine worked on: no id is minted
+   * (that happens later, on the insert path), and the fields the rule
+   * engine only uses for matching — `payee_name`, `balance`,
+   * `category_group` — are gone.
+   *
+   * A row marked `skipTransaction` IS in here: the skip happens later, on
+   * the write path, and a row the caller lined up needs an entry of its
+   * own even when nothing else will report it.
+   *
+   * Only the PREVIEW reports it. The real import does not need it, and
+   * its response is what an API caller pays for.
+   */
+  ruledTransactions?: PreviewTransaction[];
 };
 
 export async function reconcileTransactions(
@@ -810,6 +837,15 @@ export async function reconcileTransactions(
     added: added.map(trans => trans.id),
     updated: updated.map(trans => trans.id),
     updatedPreview,
+    // The rows as the rules left them. The commit loop above does not
+    // mutate them — the insert path copies the transaction before it
+    // mints an id — so these are still the post-rule transactions.
+    //
+    // Only the PREVIEW reports them: the real import does not need them,
+    // and its response is what an API caller pays for.
+    ruledTransactions: isPreview
+      ? transactionsStep3.map(({ trans }) => trans)
+      : undefined,
   };
 }
 
@@ -840,6 +876,64 @@ export function compareFuzzyMatchCandidates(
   return aDistance - bDistance || aHasImportedId - bHasImportedId;
 }
 
+/**
+ * Find the transfer mirrors a file row could already be the other side of.
+ *
+ * When a row in account A is marked as a transfer to B, `transfer.onInsert`
+ * creates a mirror in B with the negated amount but NO imported_id. When B's
+ * statement arrives later, its bank FITID cannot match that mirror, so the
+ * normal fuzzy tier pairs them on amount + date. That is fragile: a cent of
+ * difference or a week of drift makes it miss, and a second ordinary row is
+ * inserted beside the orphaned mirror.
+ *
+ * A mirror carries `transfer_id`, which no ordinary row does. That is the
+ * extra signal this query uses. It returns one candidate for the guard to
+ * bind, or two or more so the caller flags ambiguity and lets the later
+ * fuzzy passes run instead of inserting a second transfer pair.
+ *
+ * Candidates live in the account being imported. The other account is only
+ * checked for the source leg that links back.
+ */
+async function findTransferMirrorCandidates({
+  acctId,
+  transferAcctId,
+  amount,
+  date,
+  excludedIds,
+}: {
+  acctId: string;
+  transferAcctId: string;
+  amount: number;
+  date: string;
+  excludedIds: ReadonlySet<string>;
+}): Promise<db.DbViewTransaction[]> {
+  const sevenDaysBefore = db.toDateRepr(monthUtils.subDays(date, 7));
+  const sevenDaysAfter = db.toDateRepr(monthUtils.addDays(date, 7));
+  // Both legs in the SAME account carry the same sign: the mirror created
+  // from A's debit is a credit in B, and B's statement for that transfer is
+  // also a credit. So match the amount as-is, not its negation.
+  //
+  // Only ALIVE mirrors with a live linking source are candidates; binding
+  // onto a tombstoned row would make the import silently disappear. This is
+  // intentionally stricter than the FITID tier's reimportDeleted quirk.
+  const rows = await db.all<db.DbViewTransaction>(
+    `SELECT m.* FROM v_transactions_internal_alive m
+     WHERE m.account = ?
+       AND m.amount = ?
+       AND m.date >= ? AND m.date <= ?
+       AND m.transfer_id IS NOT NULL
+       AND m.imported_id IS NULL
+       AND EXISTS (SELECT 1 FROM v_transactions_internal_alive src
+                   WHERE src.id = m.transfer_id
+                     AND src.account = ?
+                     AND src.transfer_id = m.id)`,
+    [acctId, amount || 0, sevenDaysBefore, sevenDaysAfter, transferAcctId],
+  );
+  // A mirror already claimed by another row in this same batch is not a
+  // candidate: two rows binding it would overwrite each other's updates.
+  return rows.filter(row => !excludedIds.has(row.id));
+}
+
 export async function matchTransactions(
   acctId,
   transactions,
@@ -861,7 +955,7 @@ export async function matchTransactions(
             .select('value'),
         ).then(data => String(data?.data?.[0]?.value ?? 'true') === 'true');
 
-  const hasMatched = new Set();
+  const hasMatched = new Set<string>();
   const exactMatchedParentIds = new Set<db.DbViewTransaction['id']>();
 
   const { normalized, payeesToCreate } = isBankSyncAccount
@@ -881,7 +975,19 @@ export async function matchTransactions(
     subtransactions,
   } of normalized) {
     // Run the rules
-    const trans = await runRules(originalTrans, accountsMap);
+    const { transaction: trans, appliedRules } = await runRulesWithAppliedRules(
+      originalTrans,
+      accountsMap,
+    );
+    // Which rules fired, and which fields they took. It rides along with
+    // the transaction so a caller can show the user what a rule will do to
+    // the row. The field starts with an underscore, so the insert path
+    // ignores it — `conform` skips every field that starts with one.
+    //
+    // It rides on the real import too, not only on the preview: the
+    // transactions travel in `updatedPreview` either way, and the
+    // attribution is a few bytes beside them.
+    trans._appliedRules = appliedRules;
 
     let match: db.DbViewTransaction | null = null;
     let fuzzyDataset:
@@ -919,6 +1025,30 @@ export async function matchTransactions(
 
         if (isBankSyncAccount && match.is_parent) {
           exactMatchedParentIds.add(match.id);
+        }
+      }
+    }
+
+    // A row whose (post-rule) payee is a transfer payee is the OTHER side
+    // of a transfer we already imported. Its mirror in this account has no
+    // imported_id, so the FITID tier above cannot find it. Bind a single
+    // match; several mirrors set the ambiguity flag and fall through to the
+    // fuzzy passes.
+    if (!match && trans.payee) {
+      const payee = await db.getPayee(trans.payee);
+      if (payee?.transfer_acct) {
+        const mirrors = await findTransferMirrorCandidates({
+          acctId,
+          transferAcctId: payee.transfer_acct,
+          amount: trans.amount,
+          date: trans.date,
+          excludedIds: new Set(hasMatched),
+        });
+        if (mirrors.length > 1) {
+          trans._ambiguousTransfer = true;
+        } else if (mirrors.length === 1) {
+          match = mirrors[0];
+          hasMatched.add(match.id);
         }
       }
     }
