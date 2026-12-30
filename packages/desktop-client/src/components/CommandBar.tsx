@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { ComponentType, ReactNode, SVGProps } from 'react';
+import { useHotkeysContext } from 'react-hotkeys-hook';
 import { Trans, useTranslation } from 'react-i18next';
 
 import {
@@ -25,6 +26,11 @@ import { useModalState } from '#hooks/useModalState';
 import { useNavigate } from '#hooks/useNavigate';
 import { useReports } from '#hooks/useReports';
 import { useSidebarMenu } from '#hooks/useSidebarMenu';
+import {
+  shouldBlockCommandBar,
+  useImportEntry,
+  useImportReviewCommand,
+} from '#import-review';
 import type { Binding, SheetFields, SheetNames } from '#spreadsheet';
 import {
   accountBalance,
@@ -95,12 +101,15 @@ export function CommandBar() {
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState('');
   const navigate = useNavigate();
+  const { activeScopes } = useHotkeysContext();
   const [budgetName] = useMetadataPref('budgetName');
   const { modalStack } = useModalState();
   const { startTour } = useTour();
 
   const { availableItems: menuItems } = useSidebarMenu();
   const menuItemDetails = useSidebarMenuItemDetails();
+  const importReviewCommand = useImportReviewCommand();
+  const importEntry = useImportEntry();
 
   const navigationItems = useMemo(
     () => [
@@ -142,12 +151,19 @@ export function CommandBar() {
     (e: KeyboardEvent) => {
       if (e.key === 'k' && (e.metaKey || e.ctrlKey)) {
         e.preventDefault();
-        // Do not open CommandBar if a modal is already open
-        if (modalStack.length > 0) return;
+        // Do not open CommandBar if a modal is already open, or while the
+        // import review owns the keyboard — it binds plain letters. The
+        // review's hotkey scope is off on its setup screen, so Ctrl+K keeps
+        // working there.
+        if (
+          shouldBlockCommandBar({ modalCount: modalStack.length, activeScopes })
+        ) {
+          return;
+        }
         setOpen(true);
       }
     },
-    [modalStack.length],
+    [modalStack.length, activeScopes],
   );
 
   useEffect(() => {
@@ -229,6 +245,40 @@ export function CommandBar() {
         Icon: SvgNotesPaperText,
       })),
       onSelect: ({ id }) => handleNavigate(`/reports/custom/${id}`),
+    },
+    {
+      key: 'import-review',
+      heading: t('Import'),
+      items: [
+        // The jump items only make sense with the keyboard review on, so
+        // they are hidden when the opt-in pref is off. The opt-in toggle
+        // itself stays visible in both cases so the review can be turned on.
+        ...(importEntry.isVisible
+          ? [
+              {
+                id: 'import-review-new',
+                name: t('Import a file'),
+                Icon: importReviewCommand.item.Icon,
+              },
+            ]
+          : []),
+        importReviewCommand.item,
+        ...(importEntry.isVisible && importReviewCommand.resumeItem
+          ? [importReviewCommand.resumeItem]
+          : []),
+      ],
+      onSelect: ({ id }) => {
+        setOpen(false);
+        if (id === 'import-review-new') {
+          importEntry.open();
+        } else if (id === 'import-review-resume') {
+          // The page reads the saved review from localStorage itself, so
+          // the session blob never has to travel through the URL.
+          handleNavigate('/import?resume=1');
+        } else {
+          importReviewCommand.toggle();
+        }
+      },
     },
     {
       key: 'help',
