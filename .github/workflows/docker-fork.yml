@@ -1,0 +1,195 @@
+name: Build Fork Docker Image
+
+# Publishes the sync-server image for this fork's `main` branch, once both
+# `Test` and `E2E Tests` have passed on the commit. A manual run publishes
+# without waiting for them.
+#
+# This is fork-local rather than a patch to upstream's docker-nightly.yml:
+#   - upstream's only triggers on `master` and only runs on organization-owned
+#     repositories (it uses Depot runners, which need an org);
+#   - upstream publishes to the `actualbudget` namespace, which this fork must
+#     not push to;
+#   - keeping it separate keeps rebasing onto upstream's releases clean.
+#
+# The image goes to this repository's own GitHub Container Registry namespace. A
+# package scoped to a personal account is private on first publish, so it has to
+# be flipped to Public once, by hand, under the repository's Packages tab.
+#
+# The fork publishes one flavour, for one platform: linux/amd64 on glibc
+# (Debian bookworm). Upstream also builds an Alpine image, and uses it to
+# support 32-bit ARM; neither matters here, and the Alpine leg would double
+# the build time for a second image nobody pulls.
+#
+# Last synced against upstream's docker-nightly.yml at v26.11.0.
+
+on:
+  # Runs with a write token, so the gate only lets through this repository's
+  # own pushes to `main`, never a pull request.
+  workflow_run: # zizmor: ignore[dangerous-triggers]
+    workflows: ['Test', 'E2E Tests']
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  IMAGES: |
+    ghcr.io/${{ github.repository_owner }}/actual-server
+
+jobs:
+  gate:
+    name: Check that the commit passed
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      publish: ${{ steps.check.outputs.publish }}
+      sha: ${{ steps.check.outputs.sha }}
+    steps:
+      - name: Check both workflows on this commit
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # There is no checkout for `gh` to read the repository from.
+          GH_REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+        run: |
+          publish() {
+            echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+            echo "publish=$1" >> "$GITHUB_OUTPUT"
+            echo "$2"
+            exit 0
+          }
+
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            publish true "Manual run: publishing $SHA."
+          fi
+
+          for workflow in check.yml e2e-test.yml; do
+            conclusion=$(gh api "repos/$GH_REPO/actions/workflows/$workflow/runs?head_sha=$SHA&branch=main&event=push&per_page=1" \
+              --jq '.workflow_runs[0].conclusion // "pending"')
+            if [ "$conclusion" != "success" ]; then
+              publish false "$workflow is $conclusion on $SHA: not publishing."
+            fi
+          done
+
+          # A slow run of an older commit must not move `latest` backwards.
+          head=$(gh api "repos/$GH_REPO/commits/main" --jq .sha)
+          if [ "$head" != "$SHA" ]; then
+            publish false "$SHA is no longer the head of main: not publishing."
+          fi
+          publish true "Both workflows passed on $SHA: publishing."
+
+  build:
+    name: Build Docker image
+    needs: gate
+    if: needs.gate.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    # Builds queue: when both test workflows finish together, two runs pass the
+    # gate, and the second must not cancel the first halfway through its upload.
+    concurrency:
+      group: docker-fork-build
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ needs.gate.outputs.sha }}
+          persist-credentials: false
+
+      - name: Read the version
+        id: version
+        run: |
+          echo "version=$(jq -r .version packages/sync-server/package.json)" >> "$GITHUB_OUTPUT"
+          echo "short_sha=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
+
+      # Checked again after the queue: `main` may have moved since the gate, and
+      # an older build must not take the moving tags back.
+      - name: Check that this is still the head of main
+        id: head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.gate.outputs.sha }}
+        run: |
+          head=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+          if [ "$head" = "$SHA" ]; then
+            echo "current=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "current=false" >> "$GITHUB_OUTPUT"
+            echo "main has moved on: publishing only the sha tag."
+          fi
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@4d04d5d9486b7bd6fa91e7baf45bbb4f8b9deedd # v4.0.0
+
+      - name: Docker meta
+        id: meta
+        uses: docker/metadata-action@030e881283bb7a6894de51c315a6bfe6a94e05cf # v6.0.0
+        with:
+          images: ${{ env.IMAGES }}
+          # Produces:
+          # - actual-server:latest       (moving tag for the head of `main`)
+          # - actual-server:27.1.0       (moving tag for the upstream version)
+          # - actual-server:sha-abc1234  (immutable tag per commit)
+          # Only the last one when the commit is not the head of `main`.
+          flavor: latest=${{ steps.head.outputs.current == 'true' }}
+          tags: |
+            type=raw,value=${{ steps.version.outputs.version }},enable=${{ steps.head.outputs.current == 'true' }}
+            type=raw,value=sha-${{ steps.version.outputs.short_sha }}
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@4907a6ddec9925e35a0a9e82d7399ccc52663121 # v4.1.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # No restored caches: the runner has 14 GB of disk, not Depot's 130 GB.
+      - name: Set up environment
+        uses: ./.github/actions/setup
+        with:
+          cache: 'false'
+
+      - name: Build Web
+        run: yarn build:server
+
+      - name: Build image for testing
+        uses: docker/build-push-action@bcafcacb16a39f128d818304e6c9c0c18556b85f # v7.1.0
+        with:
+          context: .
+          push: false
+          load: true
+          file: packages/sync-server/docker/ubuntu.Dockerfile
+          tags: actual-server-testing
+
+      - name: Test that the docker image boots
+        timeout-minutes: 1
+        run: |
+          docker rm -f actual-server 2>/dev/null || true
+          docker run --detach --network=host --name actual-server actual-server-testing
+          HEALTHCMD=$(yq -r '.services.actual_server.healthcheck.test[1]' packages/sync-server/docker-compose.yml)
+          until docker exec actual-server sh -c "$HEALTHCMD"; do sleep 1; done
+
+      - name: Dump container logs on failure
+        if: failure()
+        run: docker logs actual-server || true
+
+      - name: Build and push image
+        uses: docker/build-push-action@bcafcacb16a39f128d818304e6c9c0c18556b85f # v7.1.0
+        with:
+          context: .
+          push: true
+          file: packages/sync-server/docker/ubuntu.Dockerfile
+          platforms: linux/amd64
+          tags: ${{ steps.meta.outputs.tags }}
