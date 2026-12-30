@@ -62,6 +62,7 @@ import { useCategories } from '#hooks/useCategories';
 import { useDateFormat } from '#hooks/useDateFormat';
 import { useFormat } from '#hooks/useFormat';
 import { useLocalPref } from '#hooks/useLocalPref';
+import { useNavigate } from '#hooks/useNavigate';
 import { usePayees } from '#hooks/usePayees';
 import { getSchedulesQuery } from '#hooks/useSchedules';
 import { SelectedProviderWithItems } from '#hooks/useSelected';
@@ -78,6 +79,8 @@ import {
   SPECIAL_VIEW_IDS,
   useTransactionTableColumns,
 } from '#hooks/useTransactionTableColumns';
+import { useOpenImportModalFor } from '#import-review';
+import type { ImportModalDescriptor } from '#import-review';
 import {
   openAccountCloseModal,
   pushModal,
@@ -238,6 +241,17 @@ type AccountInternalProps = {
     | 'offbudget'
     | 'uncategorized'
     | undefined;
+  /**
+   * Builds the descriptor for the import modal. Injected so the import
+   * experience can be chosen without this component knowing about it.
+   */
+  openImportModalFor: (
+    accountId: string,
+    filename: string,
+    onImported: (didChange: boolean) => void,
+  ) => ImportModalDescriptor;
+  /** Navigate to the standalone import page. */
+  navigateToImport: (path: string) => void;
   filterConditions: RuleConditionEntity[];
   filterConditionsOp?: 'and' | 'or';
   showBalances?: boolean;
@@ -714,22 +728,20 @@ class AccountInternal extends PureComponent<
 
       if (res) {
         if (accountId && res?.length > 0) {
-          this.props.dispatch(
-            pushModal({
-              modal: {
-                name: 'import-transactions',
-                options: {
-                  accountId,
-                  filename: res[0],
-                  onImported: (didChange: boolean) => {
-                    if (didChange) {
-                      this.fetchTransactions();
-                    }
-                  },
-                },
-              },
-            }),
+          const descriptor = this.props.openImportModalFor(
+            accountId,
+            res[0],
+            (didChange: boolean) => {
+              if (didChange) {
+                this.fetchTransactions();
+              }
+            },
           );
+          if (descriptor.kind === 'page') {
+            this.props.navigateToImport(descriptor.path);
+          } else {
+            this.props.dispatch(pushModal({ modal: descriptor.modal }));
+          }
         }
       }
     }
@@ -2129,6 +2141,8 @@ type AccountHackProps = Omit<
   AccountInternalProps,
   | 'dispatch'
   | 'splitsExpandedDispatch'
+  | 'openImportModalFor'
+  | 'navigateToImport'
   | 'onBatchEdit'
   | 'onBatchDuplicate'
   | 'onBatchLinkSchedule'
@@ -2149,10 +2163,15 @@ function AccountHack(props: AccountHackProps) {
     onSetTransfer,
   } = useTransactionBatchActions();
 
+  const openImportModalFor = useOpenImportModalFor();
+  const navigateToImport = useNavigate();
+
   return (
     <AccountInternal
       dispatch={dispatch}
       splitsExpandedDispatch={splitsExpandedDispatch}
+      openImportModalFor={openImportModalFor}
+      navigateToImport={path => void navigateToImport(path)}
       onBatchEdit={onBatchEdit}
       onBatchDuplicate={onBatchDuplicate}
       onBatchLinkSchedule={onBatchLinkSchedule}
