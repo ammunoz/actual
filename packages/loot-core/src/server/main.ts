@@ -43,6 +43,7 @@ import { app as syncApp } from './sync/app';
 import { app as tagsApp } from './tags/app';
 import { app as toolsApp } from './tools/app';
 import { app as transactionsApp } from './transactions/app';
+import { app as importReviewApp } from './transactions/import/review/app';
 import * as rules from './transactions/transaction-rules';
 import { redo, undo } from './undo';
 
@@ -146,6 +147,7 @@ app.combine(
   rulesApp,
   adminApp,
   transactionsApp,
+  importReviewApp,
   accountsApp,
   accountGroupsApp,
   payeesApp,
