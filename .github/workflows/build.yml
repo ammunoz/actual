@@ -10,7 +10,7 @@ env:
 on:
   push:
     branches:
-      - master
+      - main
   pull_request:
   merge_group:
 
@@ -19,11 +19,11 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   setup:
-    runs-on: depot-ubuntu-latest
+    runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
@@ -37,7 +37,7 @@ jobs:
 
   api:
     needs: setup
-    runs-on: depot-ubuntu-latest
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -58,7 +58,7 @@ jobs:
 
   crdt:
     needs: setup
-    runs-on: depot-ubuntu-latest
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -79,7 +79,7 @@ jobs:
 
   web:
     needs: setup
-    runs-on: depot-ubuntu-latest
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -94,46 +94,9 @@ jobs:
           name: actual-web
           path: packages/desktop-client/build
 
-  mobile:
-    needs: setup
-    runs-on: depot-macos-latest
-    env:
-      ANDROID_HOME: /Users/runner/Library/Android/sdk
-      ANDROID_SDK_ROOT: /Users/runner/Library/Android/sdk
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          persist-credentials: false
-      - name: Set up environment
-        uses: ./.github/actions/setup
-      - name: Cache CocoaPods
-        uses: ./.github/actions/cache-cocoapods
-      # Maven Central rate-limits CI runners, which fails the Gradle build.
-      - name: Download Gradle dependencies from a Maven Central mirror
-        run: mkdir -p ~/.gradle/init.d && cp .github/gradle/maven-central-mirror.init.gradle ~/.gradle/init.d/
-      # The native dependency downloads (CocoaPods, Gradle) occasionally fail.
-      - name: Build Mobile Apps
-        uses: nick-fields/retry@ad984534de44a9489a53aefd81eb77f87c70dc60 # v4.0.0
-        with:
-          timeout_minutes: 45
-          max_attempts: 3
-          retry_wait_seconds: 15
-          command: yarn build:mobile
-      - name: Upload Android Build
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: actual-android
-          path: packages/mobile-client/build/app-debug.apk
-      # The app alone, without the archive's debug symbols.
-      - name: Upload iOS Build
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: actual-ios
-          path: packages/mobile-client/build/App.xcarchive/Products/Applications/App.app
-
   cli:
     needs: setup
-    runs-on: depot-ubuntu-latest
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -154,7 +117,7 @@ jobs:
 
   server:
     needs: setup
-    runs-on: depot-ubuntu-latest
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:

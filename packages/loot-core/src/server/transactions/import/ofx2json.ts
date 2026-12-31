@@ -12,9 +12,20 @@ type OFXTransaction = {
   type: string;
 };
 
-type OFXParseResult = {
+export type OFXParseResult = {
   headers: Record<string, unknown>;
   transactions: OFXTransaction[];
+  /**
+   * Distinct bank-account identities declared by the file.
+   *
+   * Each identity is a stable key made from
+   * the bank id and account id (`BANKID\|ACCTID`) when both are present, or
+   * the institution and account id (`ORG\|FID\|ACCTID`) otherwise. `|` and
+   * backslash inside each component are backslash-escaped so different
+   * accounts cannot collide on the same key. Entries with no usable identity
+   * are left out entirely.
+   */
+  ofxIdentities: string[];
 };
 
 function sgml2Xml(sgml) {
@@ -45,11 +56,25 @@ async function parseXml(content) {
   });
 }
 
+/**
+ * The statement kind whose transactions `getStmtTrn` imports.
+ *
+ * Credit-card wins, then investment, then bank. Identity collection must use
+ * the same choice so it never records accounts from statements whose
+ * transactions were not imported.
+ */
+function ofxStatementKind(ofx): 'CC' | 'INV' | 'BANK' {
+  if (ofx?.['CREDITCARDMSGSRSV1'] != null) return 'CC';
+  if (ofx?.['INVSTMTMSGSRSV1'] != null) return 'INV';
+  return 'BANK';
+}
+
 function getStmtTrn(data) {
   const ofx = data?.['OFX'];
-  if (ofx?.['CREDITCARDMSGSRSV1'] != null) {
+  const kind = ofxStatementKind(ofx);
+  if (kind === 'CC') {
     return getCcStmtTrn(ofx);
-  } else if (ofx?.['INVSTMTMSGSRSV1'] != null) {
+  } else if (kind === 'INV') {
     return getInvStmtTrn(ofx);
   } else {
     return getBankStmtTrn(ofx);
@@ -103,6 +128,162 @@ function getInvStmtTrn(ofx) {
 
 function getAsArray(value) {
   return Array.isArray(value) ? value : value === undefined ? [] : [value];
+}
+
+/**
+ * The financial institution declared by the file's sign-on response.
+ *
+ * OFX calls the institution id `FID` (there is no `FIID` element), paired
+ * with the human-readable `ORG`. Both may be absent — many banks omit the
+ * whole `FI` block — so callers must treat this as optional.
+ */
+function getOfxFi(data): { ORG?: string; FID?: string } | undefined {
+  return data?.['OFX']?.['SIGNONMSGSRSV1']?.['SONRS']?.['FI'];
+}
+
+function normalizeOfxValue(value): string {
+  return value == null ? '' : String(value).trim();
+}
+
+/**
+ * Normalize a value only when xml2js parsed it as a single scalar.
+ *
+ * A repeated element becomes an array and an aggregate becomes an object;
+ * neither has a meaningful string form. Such ambiguous values yield `''`,
+ * so a statement with e.g. two different BANKIDs produces no bank identity
+ * rather than guessing which one identifies the account.
+ */
+function getOfxScalarValue(value): string {
+  if (value == null || typeof value === 'object') return '';
+  return normalizeOfxValue(value);
+}
+
+/**
+ * The bank id of a `BANKACCTFROM` aggregate, or `undefined` when ambiguous.
+ *
+ * A repeated `<BANKID>` becomes an array. If it contains one distinct value
+ * that value is used; if it contains several, the statement is skipped
+ * entirely rather than falling back to ORG/FID with an untrustworthy bank id.
+ */
+function getOfxBankId(from): { value: string; ambiguous: boolean } {
+  const empty = { value: '', ambiguous: false };
+  if (from == null || typeof from !== 'object' || Array.isArray(from)) {
+    return empty;
+  }
+  const value = from['BANKID'];
+  if (!Array.isArray(value)) {
+    return { value: getOfxScalarValue(value), ambiguous: false };
+  }
+  const distinct = new Set(
+    value
+      .filter(v => v != null && typeof v !== 'object')
+      .map(normalizeOfxValue),
+  );
+  return distinct.size === 1
+    ? { value: [...distinct][0], ambiguous: false }
+    : { ...empty, ambiguous: true };
+}
+
+/** Escape the separator and backslashes so a component cannot forge a `|`. */
+function escapeOfxIdentityPart(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/\|/g, '\\|');
+}
+
+/**
+ * The account ids declared by an aggregate, in file order and deduped.
+ *
+ * xml2js turns a repeated `<ACCTID>` into an array; each distinct non-empty
+ * id gets its own identity. A text-valued aggregate (e.g. `<BANKACCTFROM>
+ * A1</BANKACCTFROM>`) is treated as the account id itself. Arrays of objects
+ * are never stringified into a `String()`-style comma list.
+ */
+function getOfxAccountIds(from): string[] {
+  let raw: unknown = from;
+  if (from != null && typeof from === 'object' && !Array.isArray(from)) {
+    raw = from['ACCTID'];
+  }
+  const values = getAsArray(raw);
+  const ids: string[] = [];
+  for (const value of values) {
+    if (value != null && typeof value === 'object') continue;
+    const id = normalizeOfxValue(value);
+    if (id && !ids.includes(id)) ids.push(id);
+  }
+  return ids;
+}
+
+/**
+ * Build the identities for one statement's account ids.
+ *
+ * A bank statement supplies `BANKID` and `ACCTID`, which together identify
+ * the account (`BANKID\|ACCTID`) — the bank id alone is not enough, since one
+ * bank has many accounts. Credit-card and investment statements have no
+ * `BANKID`, so their `ACCTID` is paired with the file's `ORG`/`FID` instead.
+ */
+function buildOfxIdentities(
+  accountIds: string[],
+  bankId: string,
+  fi: { ORG?: string; FID?: string } | undefined,
+): string[] {
+  const bankIdPart = escapeOfxIdentityPart(bankId);
+  const orgPart = escapeOfxIdentityPart(getOfxScalarValue(fi?.ORG));
+  const fidPart = escapeOfxIdentityPart(getOfxScalarValue(fi?.FID));
+  const identities: string[] = [];
+  for (const accountId of accountIds) {
+    if (!accountId) continue;
+    const accountIdPart = escapeOfxIdentityPart(accountId);
+    if (bankIdPart) {
+      identities.push(`${bankIdPart}|${accountIdPart}`);
+    } else if (orgPart && fidPart) {
+      identities.push(`${orgPart}|${fidPart}|${accountIdPart}`);
+    }
+  }
+  return identities;
+}
+
+/**
+ * Collect the identities declared by the statement blocks of the kind whose
+ * transactions `getStmtTrn` imports. A mixed file records identities for only
+ * that kind, so accounts from unimported statements cannot poison the map.
+ */
+function getOfxIdentities(data): string[] {
+  const ofx = data?.['OFX'];
+  if (!ofx) return [];
+  const fi = getOfxFi(data);
+  const identities: string[] = [];
+  const add = (newIdentities: string[]) => {
+    for (const identity of newIdentities) {
+      if (!identities.includes(identity)) identities.push(identity);
+    }
+  };
+
+  const kind = ofxStatementKind(ofx);
+  if (kind === 'BANK') {
+    for (const stmtTrnRs of getAsArray(ofx['BANKMSGSRSV1']?.['STMTTRNRS'])) {
+      const from = stmtTrnRs?.['STMTRS']?.['BANKACCTFROM'];
+      const bankId = getOfxBankId(from);
+      if (bankId.ambiguous) continue;
+      add(buildOfxIdentities(getOfxAccountIds(from), bankId.value, fi));
+    }
+  } else if (kind === 'CC') {
+    for (const stmtTrnRs of getAsArray(
+      ofx['CREDITCARDMSGSRSV1']?.['CCSTMTTRNRS'],
+    )) {
+      const from = stmtTrnRs?.['CCSTMTRS']?.['CCACCTFROM'];
+      add(buildOfxIdentities(getOfxAccountIds(from), '', fi));
+    }
+  } else {
+    for (const stmtTrnRs of getAsArray(
+      ofx['INVSTMTMSGSRSV1']?.['INVSTMTTRNRS'],
+    )) {
+      // Investment statements identify the account with `INVACCTFROM`, an
+      // InvestmentAccount aggregate carrying ACCTID (and BROKERID).
+      const from = stmtTrnRs?.['INVSTMTRS']?.['INVACCTFROM'];
+      add(buildOfxIdentities(getOfxAccountIds(from), '', fi));
+    }
+  }
+
+  return identities;
 }
 
 function mapOfxTransaction(stmtTrn): OFXTransaction {
@@ -189,5 +370,6 @@ export async function ofx2json(
   return {
     headers,
     transactions: getStmtTrn(dataParsed).map(mapOfxTransaction),
+    ofxIdentities: getOfxIdentities(dataParsed),
   };
 }

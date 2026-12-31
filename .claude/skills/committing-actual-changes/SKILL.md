@@ -1,16 +1,27 @@
 ---
 name: committing-actual-changes
-description: Use when creating or amending a git commit or a pull request in the Actual Budget repo (actualbudget/actual) ("commit this", "open a PR", "push these changes", "ship it"), when finishing work where committing or opening a PR is the natural next step, or when the user mentions the PR template, git hooks, or `--no-verify`.
+description: Use whenever creating, drafting, finalizing, or amending a git commit or a pull request in the Actual Budget repo (actualbudget/actual) — including phrases like "commit this", "make a commit", "stage and commit", "open a PR", "create a pull request", "send this for review", "push these changes", "ship it", "submit a PR", "raise a PR", or any time finishing implementation work in this repo where committing or opening a PR is the natural next step. Also trigger when the user mentions the `[AI]` prefix, the PR template, git hooks, or `--no-verify` in this repo. The repo enforces strict, non-obvious rules for AI-generated contributions (mandatory `[AI]` prefix on every commit message and PR title, agents fill in the PR template in English with a robot-emoji disclosure, never skipping hooks, specific git-safety constraints, a pre-commit quality checklist) and not following them produces commits and PRs that have to be redone or manually fixed by a maintainer.
 ---
 
 # Committing Changes in actualbudget/actual
-
-The repo enforces strict, non-obvious rules for AI-generated contributions: a fixed PR description format with a human-only summary, never skipping hooks, specific git-safety constraints and a pre-commit quality checklist. Commits and PRs that ignore them have to be redone or fixed by hand by a maintainer.
 
 Before creating any git commit or pull request in this repo, read:
 
 **`.github/agents/pr-and-commit-rules.md`**
 
-It is the authoritative source for the rules you must apply yourself, chiefly the PR description format: which sections you may write, and which stay blank for the human author. A hook blocks PR creation through the GitHub MCP tool when the body breaks those rules, and CI checks every PR. The mechanical commit/git rules are enforced by tooling and aren't restated there.
+It is the authoritative source for the rules you must apply yourself: the `[AI]` PR-title prefix and filling in the PR template in English with a 🤖 agent disclosure. The mechanical commit/git rules are enforced by tooling and aren't restated there. Read it on every commit/PR session so any updates are picked up automatically.
 
-The rules file is short and it evolves, so read it on every commit/PR session rather than relying on memory.
+## The one rule worth restating
+
+Every commit message and every pull request title MUST begin with `[AI]`. Nothing checks either one for you. Examples:
+
+- `[AI] Fix type error in account validation` — correct
+- `Fix type error in account validation` — wrong, missing prefix
+
+The PR-template rule and the rest live in the rules file. A PR created by an agent must have its template filled in (English, with a 🤖 disclosure that an agent wrote it). Read the rules file before each commit/PR rather than relying on this skill's summary, because the rules file evolves and this skill deliberately does not restate it.
+
+## Why this matters
+
+Maintainers triage AI-authored contributions separately, and the `[AI]` prefix is what makes that triage fast. Without it the PR looks like a normal human contribution and the wrong review process gets applied. Agents fill in the PR template so the PR is ready to review; the 🤖 disclosure makes it clear exactly which parts an agent wrote, so a human can verify the claims instead of assuming a person wrote them.
+
+The rules file is short. Read it.
